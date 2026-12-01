@@ -184,9 +184,10 @@ One row per method, and the only place a method is named:
 | `states_source` | conformation directory, used only by the native builders |
 
 A `native_*` builder applies to the **target** run only: it reads each domain's
-sequence out of its own states. The native **decoy** run keeps that selection and
+sequence out of its own states and exports them as
+`selected/native_<T>_selected.csv`. The native **decoy** run reuses that file and
 goes through `build_pullback_batch_fast.py --structure-kind decoy` like every
-other method, so it needs `selected/native_<T>_selected.csv` to exist.
+other method, so the two runs score the same sequences.
 
 `scores_dir` is recorded rather than derived because three historical runs do
 not follow the `<method>_scores` convention: `spinet_new_param` wrote to

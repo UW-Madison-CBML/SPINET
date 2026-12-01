@@ -248,6 +248,7 @@ def commands(run: Run, host: str, workers: int = 1) -> list:
         out.append(("build", [PY, str(HERE / "build_native_pullback_batch.py"),
                               flag, source,
                               "--temperature", run.temperature,
+                              "--export-selected", str(run.selected),
                               "--out", str(run.batch)], False, None))
     else:
         out.append(("build", [PY, str(HERE / "build_pullback_batch_fast.py"),

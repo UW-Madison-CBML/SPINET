@@ -173,6 +173,7 @@ def build_domain_package(domain: str, temperature: str, source: Path, package_di
                 "temperature": temperature,
                 "method": "native",
                 "design_id": "native",
+                "structure_kind": "target",
                 "sequence_id": sequence_id,
                 "state_id": state_id,
                 "sequence": native_sequence,
@@ -221,6 +222,10 @@ def main() -> None:
     parser.add_argument("--domains-file", type=Path)
     parser.add_argument("--max-domains", type=int)
     parser.add_argument("--skip-existing", action="store_true")
+    parser.add_argument("--export-selected", type=Path,
+                        help="Also write the native sequences as a selected-sequence "
+                             "CSV. The decoy run for the same temperature reuses it, "
+                             "so the two runs score the same sequences.")
     args = parser.parse_args()
 
     # This builder only ever writes target structures, and names its manifests
@@ -276,6 +281,22 @@ def main() -> None:
     packages.to_csv(packages_path, sep="\t", index=False, quoting=csv.QUOTE_MINIMAL)
     jobs.to_csv(jobs_path, sep="\t", index=False, quoting=csv.QUOTE_MINIMAL)
     failures_df.to_csv(failures_path, index=False)
+
+    # One native sequence per domain, in the schema select_sequences.py produces
+    # for designed methods, so the decoy run can go through the normal builder.
+    if args.export_selected and not jobs.empty:
+        selected = (jobs[["domain", "temperature", "method", "design_id", "sequence"]]
+                    .drop_duplicates()
+                    .sort_values("domain")
+                    .reset_index(drop=True))
+        clashing = selected.domain[selected.domain.duplicated()].unique()
+        if len(clashing):
+            raise SystemExit(
+                f"native sequence is not unique within {sorted(clashing)[:5]}; "
+                f"refusing to write {args.export_selected}")
+        args.export_selected.parent.mkdir(parents=True, exist_ok=True)
+        selected.to_csv(args.export_selected, index=False)
+        print(f"Selected sequences: {args.export_selected} ({len(selected)} domains)")
 
     print("\\nBuild complete")
     print(f"Domains requested: {len(domains)}")
