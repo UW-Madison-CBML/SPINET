@@ -1,0 +1,18 @@
+# Generated batches and AF3 output (tens of GB)
+af3_batch_*/
+analysis_*/
+
+# Shared pullback assets, built once
+shared_*/
+
+# Data: selections in, scores out
+selected/
+scores/
+
+# Weights and transfer artifacts
+af3.bin.zst
+*.tar.gz
+*.tar
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
