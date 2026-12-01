@@ -363,4 +363,17 @@ Checked end to end on 2026-11-30 against a 10-run, 1184-archive dataset:
   no usable trajectory.
 - `benchmark.ipynb` reproduced a previously computed
   `matched_domain_model.csv` exactly: 396 rows, 44 matched domains, 9 models,
-  maximum absolute difference 0.0 on every metric column.
+  maximum absolute difference 0.0 on every metric column. With `AF3_FILES` set,
+  the oracle section produced `bo5_summary.csv` over the same 44 domains.
+
+Two things are **not** covered by that, because neither can run on a laptop:
+
+| | |
+|---|---|
+| building the image from `bioemu.def` | not validated |
+| GPU sampling (`worker.py`, `run.sh`, `sample.sub`) | not re-run since the published runs |
+
+The single check that covers both is worth doing once on a GPU node: sample two
+or three sequences with a freshly built image and confirm `analyze.py` reads the
+resulting `samples.xtc`. That exercises the dependency set, the model load, the
+GPU path and the output format in one go.

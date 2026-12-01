@@ -475,6 +475,29 @@ analysis_tables/
 `summary_table.csv`, `summary_table.md`, `domain_mean_scores.csv`,
 `tm_selected_candidates.csv` and `diagnostics.csv`.
 
+## Validation
+
+Every stage was run against the data behind the published results and compared
+to it, rather than only inspected:
+
+| stage | check |
+|---|---|
+| `select` | 17 of 18 selections regenerate byte-for-byte; the 18th predates two metadata columns and has identical sequences |
+| `build` | assets from the conformation tarballs match the published `references/` and template CIFs byte-for-byte; `--states-dir` and `--pca-tar-dir` produce byte-identical packages |
+| `queue` | regenerated queue file byte-identical, 796 rows |
+| `score` (target) | 1000 rows, every column identical to the published scores |
+| `score` (decoy) | all 2314 jobs; every column identical except the two that record absolute paths |
+| `normalize` | byte-identical |
+| `--workers` | parallel output byte-identical to serial, for both scorers |
+| decoy assets | 57 of 57 domains identical to the published assets |
+| decoy map | `build_decoy_map_foldseek.py` and the USalign fallback both run; `validate_decoy_map_foldseek.py` passes |
+| native target to decoy | one build of each: same sequences, `structure_kind` target and decoy respectively |
+| CHTC | run directory, queue filename and template files checked against the cluster; `rsync --dry-run` resolves |
+| `verify` | 31 of 31 registered runs clean |
+
+AF3 itself was not re-run: the comparisons above reuse the predictions from the
+published runs, which is what makes them exact.
+
 ## Score outputs
 
 A target run writes `all_af3_samples.csv` (one row per AF3 sample),
