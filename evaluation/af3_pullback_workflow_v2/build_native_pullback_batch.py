@@ -223,8 +223,22 @@ def main() -> None:
     parser.add_argument("--skip-existing", action="store_true")
     args = parser.parse_args()
 
+    # This builder only ever writes target structures, and names its manifests
+    # packages_<T>_native.tsv. Pointing it at a decoy batch would produce target
+    # packages under a decoy name, which nothing downstream would notice.
+    if args.out.name.endswith("_decoy"):
+        raise SystemExit(
+            f"{args.out} looks like a decoy batch, but this builder only makes "
+            f"target structures. Build the decoy batch with "
+            f"build_pullback_batch_fast.py --structure-kind decoy.")
+
     source_index = (index_pca_tarballs(args.pca_tar_dir) if args.pca_tar_dir
                     else index_states_dir(args.states_dir))
+    if not source_index:
+        raise SystemExit(
+            f"No conformations found in "
+            f"{args.pca_tar_dir or args.states_dir}; a typo here would otherwise "
+            f"produce an empty batch.")
     domains = sorted(source_index)
     if args.domains_file:
         keep = {x.strip() for x in args.domains_file.read_text().splitlines() if x.strip()}

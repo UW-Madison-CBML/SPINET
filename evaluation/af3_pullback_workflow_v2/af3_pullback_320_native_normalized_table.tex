@@ -1,0 +1,16 @@
+\begin{table}
+\centering
+\caption{Native-normalized structural recovery under AlphaFold3 template pullback at 320~K. Values are domain-level median (IQR), computed as design minus native on the same domain.}
+\label{tab:af3_pullback_320_native_normalized}
+\setlength{\tabcolsep}{8pt}
+\renewcommand{\arraystretch}{1.1}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+Model & $\Delta$TM-like $\uparrow$ & $\Delta$lDDT $\uparrow$ & $\Delta$RMSD (\AA) $\downarrow$ \\
+\midrule
+\textbf{$\texttt{SPINET}$} & -0.044 (-0.086---0.016) & -0.060 (-0.089---0.029) & +0.516 (+0.120--+1.031) \\
+Node-only & - & - & - \\
+\bottomrule
+\end{tabular}}
+\end{table}

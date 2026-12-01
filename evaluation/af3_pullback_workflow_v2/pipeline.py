@@ -220,7 +220,7 @@ def make_run(methods, method, temperature, kind, root) -> Run:
 def commands(run: Run, host: str, workers: int = 1) -> list:
     """(stage, argv or shell string, is_remote, skip_reason) in workflow order."""
     out = []
-    native = run.spec.builder.startswith("native")
+    native = run.spec.builder.startswith("native") and run.kind == "target"
 
     if native:
         out.append(("select", None, False,
@@ -431,12 +431,15 @@ def verify(run: Run) -> Report:
     rep = Report(f"{run.spec.label}  {run.method}@{run.temperature}  kind={run.kind}")
 
     # --- select -----------------------------------------------------------
-    if run.spec.builder.startswith("native"):
+    if run.spec.builder.startswith("native") and run.kind == "target":
         source = Path(run.spec.states_source or "")
         if not source.is_absolute():
             source = run.root / source
-        rep.skip("select", "native sequences come from the conformations; "
-                           f"source {'present' if source.exists() else 'MISSING'}: {source}")
+        if source.exists():
+            rep.skip("select", f"native sequences come from the conformations in {source}")
+        else:
+            rep.fail("select", f"conformation source {source} is missing; "
+                               f"set states_source in methods.csv")
     else:
         # Only a design run has a selected-sequence CSV to check.
         if not run.selected.exists():

@@ -1,0 +1,17 @@
+\begin{table}
+\centering
+\caption{Structural recovery under AlphaFold3 template pullback on the 320~K mdCATH test trajectories. Values are domain-level median (IQR). Higher TM-like score, lDDT, and pLDDT and lower RMSD indicate better recovery.}
+\label{tab:af3_pullback_320}
+\setlength{\tabcolsep}{8pt}
+\renewcommand{\arraystretch}{1.1}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Sequence source & TM-like $\uparrow$ & lDDT $\uparrow$ & RMSD (\AA) $\downarrow$ & pLDDT $\uparrow$ \\
+\midrule
+Native & 0.823 (0.611--0.922) & 0.835 (0.749--0.887) & 2.405 (1.486--4.546) & 83.29 (77.08--87.69) \\
+\textbf{$\texttt{SPINET}$} & 0.760 (0.540--0.871) & 0.777 (0.688--0.817) & 2.976 (2.051--5.490) & 73.13 (69.17--76.80) \\
+Node-only & - & - & - & - \\
+\bottomrule
+\end{tabular}}
+\end{table}

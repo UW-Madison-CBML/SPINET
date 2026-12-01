@@ -180,6 +180,13 @@ One row per method, and the only place a method is named:
 | `scores_dir` | directory under `scores/` holding the target scores |
 | `decoy_scores_dir` | same for the decoy scores |
 | `label` | display name |
+| `builder` | `fast` for designed sequences; `native_pca` or `native_dir` to read the sequences out of the conformations |
+| `states_source` | conformation directory, used only by the native builders |
+
+A `native_*` builder applies to the **target** run only: it reads each domain's
+sequence out of its own states. The native **decoy** run keeps that selection and
+goes through `build_pullback_batch_fast.py --structure-kind decoy` like every
+other method, so it needs `selected/native_<T>_selected.csv` to exist.
 
 `scores_dir` is recorded rather than derived because three historical runs do
 not follow the `<method>_scores` convention: `spinet_new_param` wrote to
