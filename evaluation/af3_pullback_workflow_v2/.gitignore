@@ -1,0 +1,25 @@
+# Generated batches and AF3 output (tens of GB)
+af3_batch_*/
+summarized_*/
+analysis_tables/
+not_in_use/
+
+# Shared pullback assets, built once from the PCA tarballs
+shared_*/
+
+# Data: model predictions in, selections and scores out
+raw_sequences_csv/
+selected/
+scores/
+split/
+
+# Weights and transfer artifacts
+af3.bin.zst
+*.tar.gz
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+
+# The repo root ignores this directory's *.csv; the method registry is config,
+# not data, so re-include it explicitly.
+!methods.csv

@@ -16,12 +16,18 @@ transfer_input_files = $(package_tar),$(MODEL_WEIGHTS)
 transfer_output_files = af3_results_$(package_id).tar.gz
 transfer_output_remaps = "af3_results_$(package_id).tar.gz=results/af3_results_$(package_id).tar.gz"
 
+request_gpus = 1
 request_cpus = 4
 request_memory = 32GB
 request_disk = 40GB
-request_gpus = 1
 
-+WantGPULab = true
-requirements = (Target.HasCHTCStaging == true) && (Machine == "bhaskargpu4000.chtc.wisc.edu")
+gpus_minimum_capability = 8.0
+gpus_minimum_memory = 20000M
+
+requirements = (GPUs_DriverVersion >= 12.6) && \
+               (Machine != "jcaicedogpu0004.chtc.wisc.edu")
+
++GPUJobLength = "short"
++is_resumable = true
 
 queue package_id,package_tar from $(queue_file)

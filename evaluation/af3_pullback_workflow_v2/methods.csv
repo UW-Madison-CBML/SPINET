@@ -1,0 +1,21 @@
+method,temperature,raw_csv,n_per_domain,kinds,scores_dir,decoy_scores_dir,label
+native,320,,1,target+decoy,native_scores,native_decoy_scores,Native
+sheaf,320,spinet_mdcath_seq_pred_320.csv,5,target+decoy,sheaf_scores,sheaf_decoy_scores,SPINET
+spinet_no_order,320,spinet_no_order_320.csv,5,target,spinet_no_order_scores,,SPINET no-order
+spinet_no_order_v2,320,spinet_no_order_v2_320.csv,5,target,spinet_no_order_v2_scores,,SPINET no-order v2
+spinet_new_param,320,spinet_new_param_320.csv,5,target,latest_spinet_scores,,SPINET new-param
+spinet_new_1,320,spinet_new_1_320.csv,5,target,spinet_v1_scores,,SPINET new-1
+dynamicmpnn,320,DynamicMPNN_finetune_mdCath320K.csv,1,target+decoy,dynamicmpnn_scores,dynamicmpnn_decoy_scores,DynamicMPNN
+dynamicmpnn_new,320,DynamicMPNN_new_mdCath320K.csv,1,target,dynamicmpnn_new_scores,,DynamicMPNN new
+dynamicmpnn_fps,320,dynamicmpnn_fps_320.csv,5,target,dynamicmpnn_fps_scores,,DynamicMPNN fps
+proteinmpnn,320,proteinmpnn_320.csv,5,target,proteinmpnn_scores,,ProteinMPNN
+adflip,320,adflip_320.csv,5,target+decoy,adflip_scores,adflip_decoy_scores,ADFlip
+pifold,320,PiFold_mdCath320K.csv,1,target+decoy,pifold_scores,pifold_decoy_scores,PiFold
+pifold_new,320,PiFold_mdCath320K_new.csv,1,target,pifold_new_scores,,PiFold new
+scfold,320,ScFold_mdCath_320K.csv,1,target+decoy,scfold_scores,scfold_decoy_scores,ScFold
+scfold_new,320,scfold_new_320.csv,5,target,scfold_new_scores,,ScFold new
+gvp,320,GVP_mdCath_320K.csv,1,target+decoy,gvp_scores,gvp_decoy_scores,GVP
+mapdiff,320,MapDiff_mdCath320K.csv,1,target+decoy,mapdiff_scores,mapdiff_decoy_scores,MapDiff
+rgcn,320,rgcn_mdcath_seq_pred_320.csv,5,target+decoy,rgcn_scores,rgcn_decoy_scores,RGCN
+node_only,320,nodeall_mdcath_seq_pred_320.csv,5,target+decoy,node_only_scores,node_only_decoy_scores,Node-only
+sheaf,450,spinet_mdcath_seq_pred_450.csv,5,target+decoy,sheaf_450_scores,sheaf_450_decoy_scores,SPINET 450K

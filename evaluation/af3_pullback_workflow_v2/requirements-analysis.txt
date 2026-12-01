@@ -1,0 +1,10 @@
+# Local (CPU) side of the workflow: packaging, scoring and the notebooks.
+# Sampling happens on CHTC inside the AlphaFold 3 container and needs none of this.
+numpy>=1.24
+pandas>=1.5
+biopython>=1.80
+# notebooks only
+matplotlib>=3.7
+seaborn>=0.12
+scipy>=1.10
+jupyterlab>=4.0

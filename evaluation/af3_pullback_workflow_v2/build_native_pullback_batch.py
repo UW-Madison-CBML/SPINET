@@ -93,13 +93,26 @@ def extract_domain(tar_path: Path, domain: str, work_dir: Path) -> Path:
         raise FileNotFoundError(f"Could not uniquely extract {domain} from {tar_path}")
     return matches[0]
 
-def build_domain_package(domain: str, temperature: str, pca_tar: Path, package_dir: Path, reference_dir: Path, job_rows: list[dict]) -> dict:
+def index_states_dir(states_dir: Path) -> dict:
+    """<states-dir>/<domain>/*.pdb -- the same conformations a PCA tarball
+    carries, supplied directly. How they were chosen does not matter here."""
+    index = {d.name: d for d in sorted(states_dir.iterdir())
+             if d.is_dir() and any(d.glob("*.pdb"))}
+    if not index:
+        raise FileNotFoundError(
+            f"{states_dir}: expected <domain>/ subdirectories containing *.pdb")
+    return index
+
+
+def build_domain_package(domain: str, temperature: str, source: Path, package_dir: Path, reference_dir: Path, job_rows: list[dict]) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"{domain}_") as tmpdir:
         tmp = Path(tmpdir)
-        domain_dir = extract_domain(pca_tar, domain, tmp)
-        state_pdbs = sorted(domain_dir.glob("state_*.pdb"))
+        # source is either a PCA tarball to unpack or a directory of states.
+        domain_dir = source if source.is_dir() else extract_domain(source, domain, tmp)
+        # The file stem becomes the state id, so state_00.pdb -> state_00.
+        state_pdbs = sorted(domain_dir.glob("state_*.pdb")) or sorted(domain_dir.glob("*.pdb"))
         if not state_pdbs:
-            raise FileNotFoundError(f"{domain}: no state_*.pdb found")
+            raise FileNotFoundError(f"{domain}: no *.pdb found in {domain_dir}")
 
         prepared_dir = tmp / "prepared"
         inputs_dir = tmp / "inputs"
@@ -116,7 +129,9 @@ def build_domain_package(domain: str, temperature: str, pca_tar: Path, package_d
             if native_sequence is None:
                 native_sequence = state_sequence
             elif native_sequence != state_sequence:
-                raise ValueError(f"{domain}: native sequence differs across PCA states")
+                raise ValueError(f"{domain}: sequence differs between states "
+                                 f"({state_id}); every state of a domain must be "
+                                 f"the same chain with no missing residues")
 
             cif_name = f"{domain}__{state_id}__target.cif"
             pdb_name = f"{domain}__{state_id}__target.pdb"
@@ -187,12 +202,20 @@ def build_domain_package(domain: str, temperature: str, pca_tar: Path, package_d
             "sequence_length": len(native_sequence),
             "total_residue_work": len(native_sequence) * len(jobs),
             "package_tar": str(package_tar),
-            "source_pca_tar": str(pca_tar),
+            "source_pca_tar": str(source),
         }
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build native AF3 pullback packages from PCA state tarballs.")
-    parser.add_argument("--pca-tar-dir", type=Path, required=True)
+    parser = argparse.ArgumentParser(
+        description="Build native AF3 pullback packages from per-domain "
+                    "conformations, given either as PCA tarballs or as a plain "
+                    "directory of PDBs.")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--pca-tar-dir", type=Path,
+                        help="Directory of PCA state tarballs (reproduces the paper)")
+    source.add_argument("--states-dir", type=Path,
+                        help="Directory laid out as <domain>/state_00.pdb ... "
+                             "Any way of choosing the conformations works.")
     parser.add_argument("--temperature", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--domains-file", type=Path)
@@ -200,8 +223,9 @@ def main() -> None:
     parser.add_argument("--skip-existing", action="store_true")
     args = parser.parse_args()
 
-    pca_index = index_pca_tarballs(args.pca_tar_dir)
-    domains = sorted(pca_index)
+    source_index = (index_pca_tarballs(args.pca_tar_dir) if args.pca_tar_dir
+                    else index_states_dir(args.states_dir))
+    domains = sorted(source_index)
     if args.domains_file:
         keep = {x.strip() for x in args.domains_file.read_text().splitlines() if x.strip()}
         domains = [d for d in domains if d in keep]
@@ -222,7 +246,7 @@ def main() -> None:
         print(f"[{i}/{len(domains)}] build {domain}")
         try:
             package_rows.append(build_domain_package(
-                domain, str(args.temperature), pca_index[domain],
+                domain, str(args.temperature), source_index[domain],
                 package_dir, reference_dir, job_rows
             ))
         except Exception as exc:
