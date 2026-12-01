@@ -74,6 +74,11 @@ Then:
 
 `native_selected.csv` is the selection the AF3 workflow writes; see
 [../af3_pullback_workflow_v2/README.md](../af3_pullback_workflow_v2/README.md).
+
+`bench.sh prepare` always passes `--top50`, so domains outside
+`top50_domains.txt` are dropped. For your own cohort add
+`--domains-file /abs/path/your_domains.txt`; to sample every domain in the input
+CSV, call `prepare.py` directly and leave `--top50` off.
 A smoke test before committing a GPU budget: prepare two sequences with
 `--samples 20`, submit, download, and run `./bench.sh analyze` on just those.
 

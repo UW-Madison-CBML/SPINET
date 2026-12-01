@@ -57,10 +57,12 @@ af3_pullback_workflow_v2/
   ../full_pca/*.tar.gz                conformations, or your own my_states/
 ```
 
-`raw_sequences_csv/*.csv` needs a domain column, a sequence column and the
-window bounds; `select_sequences.py --help` lists the overrides if your columns
-are named differently. `methods.csv` already carries one row per method used in
-the paper, so those names show what a row looks like.
+`raw_sequences_csv/*.csv` needs a domain column and a sequence column. Window
+start/end columns are optional, but must be given together: with them,
+candidates are picked across the trajectory by window position; without them,
+selection follows source-row order. `select_sequences.py --help` lists the
+overrides if your columns are named differently. `methods.csv` already carries
+one row per method used in the paper, so those rows show the format.
 
 ## Start here
 
