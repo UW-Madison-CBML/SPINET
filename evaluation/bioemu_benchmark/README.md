@@ -1,0 +1,355 @@
+# BioEmu ensemble benchmark
+
+Does a designed sequence fold into an ensemble that behaves like the native one?
+
+For every domain this pipeline samples a structural ensemble with
+[BioEmu](https://github.com/microsoft/bioemu) v1.1 from the **native** sequence
+and from each **designed** sequence, then compares the designed ensemble with
+the native ensemble of the same domain. Nothing is selected by AF3 or any other
+score: every candidate sequence is sampled, and every candidate counts.
+
+It is model-agnostic. Any inverse-folding method that can emit one CSV of
+designed sequences can be added with one command and one row in a config file.
+
+```
+selected sequences CSV
+   -> prepare.py          build one HTCondor run per model
+   -> HTCondor + BioEmu   one GPU job per sequence  ->  batch_*.tar.gz
+   -> analyze.py          MDTraj metrics + candidate-vs-native comparison (CPU)
+   -> benchmark.ipynb     matched cohort, summary table, plots
+```
+
+Sampling needs a Linux GPU and a BioEmu install. Everything after it runs on a
+laptop. This directory contains scheduling and analysis code only, no model
+weights.
+
+---
+
+## Start here
+
+End to end from a sequence CSV. Two steps are manual on purpose and are marked.
+
+```bash
+pip install -r requirements-analysis.txt
+
+# 1. one run per model, plus native: it is the reference every design is
+#    compared against, so it is not optional
+./bench.sh prepare native  /path/to/native_selected.csv
+./bench.sh prepare mymodel /path/to/mymodel_selected.csv
+
+# 2. MANUAL: the cluster round trip, once per run
+cd runs/mymodel_top50_500 && condor_submit sample.sub
+#   ... wait, then download batch_*.tar.gz into comparisons/mymodel_top50_500/ ...
+
+# 3. MANUAL: add one row per run to model_sources.csv
+
+# 4. metrics and tables
+./bench.sh analyze
+./bench.sh notebook        # then Run All
+```
+
+Sampling needs a Linux GPU and the container; everything else runs on a laptop.
+Re-running `analyze` after adding a model only computes the new one.
+
+## Quick start
+
+### 1. Sample a model
+
+`bench.sh` is the front end; it fills in the cohort and sampling settings the
+published runs used.
+
+```bash
+./bench.sh prepare mymodel /path/to/mymodel_selected.csv
+cd runs/mymodel_top50_500 && condor_submit sample.sub
+```
+
+Extra flags are passed through, so `./bench.sh prepare mymodel in.csv --samples 100`
+overrides the default. The equivalent long form is:
+
+```bash
+python prepare.py \
+  --input /path/to/mymodel_selected.csv \
+  --model mymodel \
+  --name mymodel_top50_500 \
+  --top50 --chunk-size 1 --samples 500
+```
+
+`run.sh` in this directory is a different thing: the HTCondor job executable
+that `prepare.py` copies into each run directory. You never call it yourself.
+
+Do this once per design model, and once for the native sequences. The native run
+is the reference every design is compared against, so it is required.
+
+### 2. Collect the archives
+
+Download the finished `batch_*.tar.gz` into one directory per run:
+
+```
+comparisons/
+  native_top50_500/batch_*.tar.gz
+  mymodel_top50_500/batch_*.tar.gz
+  othermodel_top50_500/batch_*.tar.gz
+```
+
+```bash
+rsync -av "USER@HOST:~/<project>/runs/<run>/outputs/batch_*.tar.gz" \
+  comparisons/<run>/
+```
+
+Archives are read in place; do not unpack them.
+
+### 3. Analyse
+
+Add one row per run to `model_sources.csv`, then:
+
+```bash
+pip install -r requirements-analysis.txt
+./bench.sh analyze
+./bench.sh notebook                # then Run All
+```
+
+`multimodel_results/summary_table.csv` holds mean (Q25-Q75) per model and
+metric; `multimodel_results/matched_domain_model.csv` is the per-domain data
+behind it.
+
+Adding a model later is cheap: drop its archives in, add its row, re-run
+`analyze.py`. Cached ensembles are reused, so only the new run is computed.
+
+---
+
+## Input format
+
+A CSV with `domain`, `design_id` and `sequence`. One row is one designed
+sequence; several candidates per domain are kept and averaged later.
+
+```csv
+domain,design_id,sequence
+2e1mC02,mymodel_00,GHKKASDLDVLRPTGPELFSLDKRSLERSADEGAESLLVAAEEAVFAVPR
+2e1mC02,mymodel_01,...
+```
+
+`--model` is a free-text label. It is stored in every archive and decides which
+ensembles get compared with which, so give each model its own label and keep it
+stable.
+
+### Sequence IDs are reproducible
+
+`prepare.py` builds `{model}__{domain}__{design_id}__r{index:05d}`, where
+`index` is the position in the *ordered, filtered* row list. With `--top50` the
+order comes from the cohort file, **not** from the order of rows in your CSV.
+That is what makes the IDs stable across machines and re-runs, so do not re-sort
+the cohort file between runs you intend to compare.
+
+---
+
+## The domain cohort
+
+`top50_domains.txt` is the list of domains to sample, one per line, in a fixed
+order. The file shipped here is the 50 mdCATH domains used for this project,
+ordered by MD mobility; replace it with your own list, or point `--domains-file`
+elsewhere.
+
+It is a dynamics-enriched selection rather than a random sample, so results on
+it should not be read as dataset-wide averages.
+
+An input CSV is allowed to cover only part of the cohort: `prepare.py` reports
+the missing domains on stderr and continues, because a domain missing from one
+model is handled later by the matched-cohort intersection. Pass
+`--require-all-domains` to make it fatal instead.
+
+---
+
+## `model_sources.csv`
+
+The single source of truth for which run folder holds which model:
+
+| column | meaning |
+|---|---|
+| `run_folder` | directory name under `--archive-dir` |
+| `model` | model label used everywhere downstream |
+| `label` | display name in tables and plots |
+| `selected_csv` | the input file that produced the run |
+
+Edit this file to add or remove a model; nothing is hard-coded per model
+anywhere else.
+
+### Why the run folder decides the label
+
+The label inside an archive is whatever `--model` was passed when the run was
+prepared. A typo there is invisible afterwards: two runs silently collapse into
+one model, one model disappears from the comparison, and the surviving model's
+scores shift by however much the foreign ensembles differ. No output looks
+wrong.
+
+So `analyze.py` does not take it on trust:
+
+- With `--model-map` (the default, `model_sources.csv`), the run folder decides.
+  Any archive whose stored label disagrees is relabelled, counted on stdout, and
+  written to `analysis/label_conflicts.csv` so the correction is visible.
+- Without a map, one model label reached from two different run folders is a
+  fatal error rather than a silent merge.
+- A run folder absent from the map is a hard error, so leftover pilots and
+  retried duplicates cannot quietly join a comparison. Pass
+  `--allow-unmapped-runs` if you really mean to include one.
+
+`analysis/label_audit.csv` lists, per run folder, how many archives and
+ensembles it contributed and which labels were stored inside them. Check it once
+per dataset: `mapped_model` and `metadata_models` should agree on every row.
+
+---
+
+## Metrics
+
+Computed per ensemble from Ca atoms only, then compared with the native
+ensemble of the same domain.
+
+| metric | definition |
+|---|---|
+| Contact MAE | mean absolute difference in contact probability over all Ca pairs at least 4 positions apart, contact = below 0.8 nm |
+| Long-range contact MAE | same, restricted to pairs at least 12 positions apart |
+| RMSF MAE (nm) | mean absolute difference in per-residue RMSF, after superposing every frame on a common reference |
+| Rg difference (nm) | absolute difference in mean radius of gyration |
+
+Aggregation is candidates within a domain first, then domains within a model, so
+a model with five candidates per domain does not outweigh one with a single
+candidate. The cohort is the intersection of domains present in **every**
+compared model, which makes the comparison paired; adding a model can shrink it.
+
+`pairwise_ca_rmsd_median_nm` summarises the spread inside one sequence's
+ensemble. BioEmu samples are independent draws, not a trajectory, so a large
+value can mean genuine state coverage or simply unfolding. It is descriptive,
+never a score.
+
+### Settings that must match across compared models
+
+`--cutoff 0.8 --sequence-separation 4 --pair-rmsd-n 500`, which are the defaults
+here. `analyze.py` records the settings beside every cached result and refuses
+to mix results computed with different ones.
+
+---
+
+## Quality control
+
+- BioEmu discards physically invalid structures, so the accepted sample count is
+  normally below the number requested. Ensembles below `MIN_SAMPLES = 100`
+  accepted structures are dropped, for the design **and** for its native
+  reference.
+- `EXCLUDED_DOMAINS` in the notebook drops specific domains from every model at
+  once, so the cohort stays matched. The two shipped there are the domains that
+  failed sampling QC in this project's dataset; set it to your own, or to an
+  empty set, for other data.
+- `worker.py` loads each ensemble with MDTraj before declaring success. BioEmu
+  can exit 0 without writing a usable trajectory, and HTCondor would otherwise
+  record that job as successful.
+- Notebook section 8 sweeps `MIN_SAMPLES` from 0 to 300 so you can see whether a
+  ranking depends on the threshold.
+
+Always report the matched-domain count next to the metrics.
+
+---
+
+## Container
+
+Build it from the recipe in this directory:
+
+```bash
+apptainer build bioemu.sif bioemu.def
+```
+
+Then stage it somewhere your scheduler can reach and pass that location to
+`prepare.py --container-image`. The image is about 6.7 GB, so the recipe is
+shipped and the image is not.
+
+> **The recipe is not a byte-exact reproduction of the image the published runs
+> used.** That image was built from an unpinned recipe in November 2026;
+> `bioemu.def` pins the five packages that were read back out of it, but not
+> their transitive dependencies, and its base image is a mutable tag rather than
+> a digest. A rebuild gives you a working, closely matched sampler, not the same
+> bytes. To pin it properly, capture a lockfile from the image you actually ran
+> (`apptainer exec <sif> python3 -m pip freeze > bioemu.lock`) and install from
+> that instead.
+
+The published runs span six GPU models, not one, because `sample.sub` asks for
+compute capability 8.0 to 9.0 and takes whatever the pool offers:
+
+| GPU | jobs |
+|---|---|
+| H200 | 1777 |
+| L40S | 272 |
+| A100-SXM4-80GB | 189 |
+| A100-SXM4-40GB | 153 |
+| L40 | 79 |
+| A100-SXM4-80GB MIG 3g.40gb | 44 |
+
+BioEmu sampling is stochastic, so expect run-to-run variation on top of that;
+the comparison is designed around it by averaging candidates within a domain and
+domains within a model.
+
+`bioemu.def` pins what the published runs actually ran, read back out of the
+image itself:
+
+| | |
+|---|---|
+| bioemu (package) | 1.3.1 |
+| bioemu checkpoint | `bioemu-v1.1`, selected by `worker.py --model_name` |
+| torch | 2.7.1+cu126 |
+| mdtraj | 1.10.3 (`worker.py` imports it to verify the ensemble) |
+| dm-haiku | 0.0.15 |
+| numpy | 2.2.6 |
+
+The package version and the checkpoint name are different numbers; `1.3.1` is
+the sampler, `bioemu-v1.1` is the weights it loads. Keep the checkpoint, the
+structure filtering and the single-sequence A3M policy identical across every
+model you intend to compare.
+
+---
+
+## Files
+
+| file | role |
+|---|---|
+| `bench.sh` | front end: `prepare`, `analyze`, `notebook` |
+| `prepare.py` | build one HTCondor run from a selected-sequence CSV |
+| `worker.py` | GPU-side sampling for one chunk, with ensemble verification |
+| `run.sh` | HTCondor job executable, copied into each run directory |
+| `analyze.py` | MDTraj metrics, label cross-check, candidate-vs-native comparison |
+| `benchmark.ipynb` | matched cohort, summary table, plots, QC sensitivity |
+| `model_sources.csv` | run folder to model mapping |
+| `top50_domains.txt` | the ordered domain cohort |
+| `requirements-analysis.txt` | CPU-side analysis dependencies |
+
+### `analyze.py` output
+
+| file | contents |
+|---|---|
+| `ensemble_summary.csv` | one row per sampled ensemble |
+| `candidate_vs_native.csv` | one row per design-vs-native comparison |
+| `domain_model_summary.csv` | candidates averaged within each (domain, model) |
+| `model_summary.csv` | domains averaged within each model |
+| `label_audit.csv` | per run folder: archives, ensembles, errors, stored labels |
+| `label_conflicts.csv` | written only when a stored label disagreed with the map |
+| `failures.csv` | archives and ensembles that could not be analysed |
+| `per_sequence/*.npz`, `*.json` | cached per-ensemble vectors and settings |
+
+### `benchmark.ipynb` output
+
+Written to `multimodel_results/`: `summary_table.csv`,
+`matched_domain_model.csv`, `model_summary_matched.csv`,
+`diversity_domain_matched.csv`, `qc_sensitivity.csv`,
+`00_input_archive_audit.csv`, and the figures `01`-`07`.
+
+---
+
+## Validation
+
+Checked end to end on 2026-11-30 against a 10-run, 1184-archive dataset:
+
+- `prepare.py` regenerates the `manifest.csv` and `sample.sub` of previously
+  submitted runs byte-for-byte, including runs whose input covers only part of
+  the cohort.
+- `analyze.py` processed all 1184 archives into 1159 ensembles and 1110
+  candidate-vs-native comparisons, correctly isolating 25 archives that carried
+  no usable trajectory.
+- `benchmark.ipynb` reproduced a previously computed
+  `matched_domain_model.csv` exactly: 396 rows, 44 matched domains, 9 models,
+  maximum absolute difference 0.0 on every metric column.
