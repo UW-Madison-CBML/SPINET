@@ -6,9 +6,9 @@ onto the conformational states that domain actually visits?
 For each domain we take `k` representative MD conformations ("states"). Each
 designed sequence is folded by AF3 once per state, with that state supplied as a
 structural template, and the prediction is scored against the state it was
-pulled toward. A **decoy** run repeats the whole thing with a structurally
-unrelated template, which gives the baseline a sequence reaches when the
-template carries no real information about it.
+pulled toward. A **decoy** run repeats the evaluation with a structurally
+unrelated template, as a control for how much of the recovery comes from
+target-specific information rather than from the sequence or the model alone.
 
 The output of this pipeline, `selected/<method>_<T>_selected.csv`, is also the
 input to the BioEmu ensemble benchmark.
@@ -100,10 +100,14 @@ and scores the wrong thing. `pipeline.py` derives the paths instead.
 `run.sh` is the front end; the method is the only thing you type.
 
 ```bash
-./run.sh adflip                 # local stages, target structures
+./run.sh adflip                 # select, build, queue: everything before the cluster
 ./run.sh adflip decoy           # same, decoy structures
-./run.sh adflip target --stage score --workers 8
+./run.sh adflip target --stage score --workers 8   # once the results are back
 ```
+
+`run` stops at `queue` by default, because `unpack` and `score` need results
+that only exist after the cluster round trip. Ask for those by name, or with
+`--through score` once the results are downloaded.
 
 Anything starting with a subcommand is forwarded to `pipeline.py` unchanged:
 
@@ -251,10 +255,10 @@ assumes, and it gives three hard requirements for any conformation you supply:
 2. every state of a domain has the same length and the same sequence
 3. the designed sequences for that domain have that same length
 
-Nothing else about the conformations matters. **You do not have to reproduce our
-PCA.** PCA is only how we picked which five frames to keep; k-means on a
-trajectory, even spacing in time, or five NMR models all work, as long as the
-three requirements above hold.
+The workflow does not require a particular conformation-selection algorithm,
+provided the structures satisfy those three requirements. **You do not have to
+reproduce our PCA** -- it is only how we picked which five frames to keep;
+k-means on a trajectory, even spacing in time, or five NMR models all work.
 
 ### Bring your own conformations
 

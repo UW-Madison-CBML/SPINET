@@ -42,6 +42,7 @@ HERE = Path(__file__).resolve().parent
 PY = sys.executable
 
 LOCAL_STAGES = ["select", "build", "queue", "unpack", "score", "normalize"]
+DEFAULT_THROUGH = "queue"   # everything that can run before the cluster
 REMOTE_STAGES = ["push", "submit", "pull"]
 ALL_STAGES = ["select", "build", "queue", "push", "submit", "pull",
               "unpack", "score", "normalize"]
@@ -65,6 +66,8 @@ class Method:
     scores_dir: str
     decoy_scores_dir: str
     label: str
+    builder: str          # fast | native_pca | native_dir
+    states_source: str    # conformation source, native builders only
 
 
 def load_methods(path: Path = HERE / "methods.csv") -> dict:
@@ -80,6 +83,8 @@ def load_methods(path: Path = HERE / "methods.csv") -> dict:
                 scores_dir=(row.get("scores_dir") or "").strip(),
                 decoy_scores_dir=(row.get("decoy_scores_dir") or "").strip(),
                 label=(row.get("label") or row["method"]).strip(),
+                builder=(row.get("builder") or "fast").strip(),
+                states_source=(row.get("states_source") or "").strip(),
             )
             key = (m.method, m.temperature)
             if key in out:
@@ -213,10 +218,16 @@ def make_run(methods, method, temperature, kind, root) -> Run:
 # --------------------------------------------------------------------------- #
 
 def commands(run: Run, host: str, workers: int = 1) -> list:
-    """(stage, argv or shell string, is_remote) in workflow order."""
+    """(stage, argv or shell string, is_remote, skip_reason) in workflow order."""
     out = []
+    native = run.spec.builder.startswith("native")
 
-    if run.kind == "target" and run.spec.raw_csv:
+    if native:
+        out.append(("select", None, False,
+                    "native sequences are read out of the conformations themselves"))
+    elif run.kind == "decoy":
+        out.append(("select", None, False, "a decoy run reuses the target selection"))
+    elif run.kind == "target" and run.spec.raw_csv:
         argv = [PY, str(HERE / "select_sequences.py"),
                 "--csv", str(run.raw), "--method", run.method,
                 "--temperature", run.temperature,
@@ -224,29 +235,40 @@ def commands(run: Run, host: str, workers: int = 1) -> list:
                 "--out", str(run.selected)]
         if run.split_csv.exists():
             argv += ["--split-csv", str(run.split_csv)]
-        out.append(("select", argv, False))
+        out.append(("select", argv, False, None))
     else:
-        out.append(("select", None, False))   # reuses the target selection
+        out.append(("select", None, False,
+                    f"methods.csv gives no raw_csv for {run.method}"))
 
-    out.append(("build", [PY, str(HERE / "build_pullback_batch_fast.py"),
-                          "--assets-dir", str(run.assets),
-                          "--sequences", str(run.selected),
-                          "--temperature", run.temperature,
-                          "--method", run.method,
-                          "--structure-kind", run.kind,
-                          "--workers", "4",
-                          "--out", str(run.batch)], False))
+    if native:
+        flag = "--pca-tar-dir" if run.spec.builder == "native_pca" else "--states-dir"
+        source = run.spec.states_source or "../full_pca"
+        if not Path(source).is_absolute():
+            source = str((run.root / source).resolve())
+        out.append(("build", [PY, str(HERE / "build_native_pullback_batch.py"),
+                              flag, source,
+                              "--temperature", run.temperature,
+                              "--out", str(run.batch)], False, None))
+    else:
+        out.append(("build", [PY, str(HERE / "build_pullback_batch_fast.py"),
+                              "--assets-dir", str(run.assets),
+                              "--sequences", str(run.selected),
+                              "--temperature", run.temperature,
+                              "--method", run.method,
+                              "--structure-kind", run.kind,
+                              "--workers", "4",
+                              "--out", str(run.batch)], False, None))
 
     out.append(("queue", [PY, str(HERE / "make_condor_queue.py"),
                           "--packages-manifest", str(run.packages_manifest),
-                          "--out", str(run.queue_file)], False))
+                          "--out", str(run.queue_file)], False, None))
 
     out.append(("push", f"ssh {host} 'mkdir -p {run.remote}/manifests {run.remote}/packages "
                         f"{run.remote}/logs {run.remote}/results'\n"
                         f"rsync -av {shlex.quote(str(run.queue_file))} "
                         f"{host}:{run.remote}/manifests/\n"
                         f"rsync -av {shlex.quote(str(run.packages) + '/')} "
-                        f"{host}:{run.remote}/packages/", True))
+                        f"{host}:{run.remote}/packages/", True, None))
 
     out.append(("submit", f"ssh {host}  # then, on CHTC:\n"
                           f"  cd {run.remote} && cp ../template/af3.bin.zst "
@@ -254,17 +276,17 @@ def commands(run: Run, host: str, workers: int = 1) -> list:
                           f"../template/run_af3_domain_batch.sh . \\\n"
                           f"    && chmod +x run_af3_domain_batch.sh \\\n"
                           f"    && condor_submit af3_domain_batch_v2.sub "
-                          f"queue_file=manifests/{run.queue_file.name}", True))
+                          f"queue_file=manifests/{run.queue_file.name}", True, None))
 
     # The remote side is quoted as one string so the remote shell, not the local
     # one, expands both ~ and the glob.
     out.append(("pull", f'rsync -av "{host}:{run.remote}/results/*.tar.gz" '
-                        f'"{run.results}/"', True))
+                        f'"{run.results}/"', True, None))
 
     out.append(("unpack", [PY, str(HERE / "unpack_af3_results.py"),
                            "--results-dir", str(run.results),
                            "--out", str(run.af3_output),
-                           "--skip-existing"], False))
+                           "--skip-existing"], False, None))
 
     scorer = HERE / ("score_decoy_pullback_batch.py" if run.kind == "decoy"
                      else "score_pullback_batch.py")
@@ -273,7 +295,7 @@ def commands(run: Run, host: str, workers: int = 1) -> list:
                           "--references-dir", str(run.references),
                           "--af3-output-dir", str(run.af3_output),
                           "--workers", str(workers),
-                          "--out", str(run.scores)], False))
+                          "--out", str(run.scores)], False, None))
 
     if run.kind == "decoy":
         out.append(("normalize", [PY, str(HERE / "normalize_target_by_decoy.py"),
@@ -282,9 +304,9 @@ def commands(run: Run, host: str, workers: int = 1) -> list:
                                   "--decoy-sequence-summary",
                                   str(run.scores / "sequence_decoy_summary.csv"),
                                   "--out",
-                                  str(run.scores / "sequence_state_decoy_normalized.csv")], False))
+                                  str(run.scores / "sequence_state_decoy_normalized.csv")], False, None))
     else:
-        out.append(("normalize", None, False))
+        out.append(("normalize", None, False, "target runs are not normalized"))
     return out
 
 
@@ -323,10 +345,8 @@ def cmd_plan(args, methods):
     print(f"# batch   {run.batch}")
     print(f"# scores  {run.scores}")
     print(f"# remote  {run.remote}\n")
-    for stage, cmd, remote in commands(run, args.host, args.workers):
+    for stage, cmd, remote, reason in commands(run, args.host, args.workers):
         if cmd is None:
-            reason = ("decoy reuses the target selection"
-                      if stage == "select" else "target runs are not normalized")
             print(f"## {stage}  (skipped: {reason})\n")
             continue
         print(f"## {stage}" + ("  [CHTC]" if remote else ""))
@@ -335,18 +355,20 @@ def cmd_plan(args, methods):
 
 def cmd_run(args, methods):
     run = make_run(methods, args.method, args.temperature, args.kind, args.root)
-    todo = LOCAL_STAGES if args.through is None else \
-        LOCAL_STAGES[:LOCAL_STAGES.index(args.through) + 1]
+    # Default stops at queue: unpack and score need results that only exist
+    # after the cluster round trip, so running them here would always fail.
+    through = args.through or DEFAULT_THROUGH
+    todo = LOCAL_STAGES[:LOCAL_STAGES.index(through) + 1]
     if args.stage:
         todo = [args.stage]
-    for stage, cmd, remote in commands(run, args.host, args.workers):
+    for stage, cmd, remote, reason in commands(run, args.host, args.workers):
         if stage not in todo:
             continue
         if remote:
             print(f"## {stage} is a CHTC step; run it yourself:\n{render(cmd)}\n")
             continue
         if cmd is None:
-            print(f"## {stage}: nothing to do for kind={run.kind}")
+            print(f"## {stage}: skipped, {reason}")
             continue
         print(f"\n=== {stage} ===\n{render(cmd)}", flush=True)
         if args.dry_run:
@@ -409,32 +431,40 @@ def verify(run: Run) -> Report:
     rep = Report(f"{run.spec.label}  {run.method}@{run.temperature}  kind={run.kind}")
 
     # --- select -----------------------------------------------------------
-    if not run.selected.exists():
-        rep.fail("select", f"missing {run.selected}")
-        return rep
-    if run.spec.raw_csv and not run.raw.exists():
-        rep.skip("select", f"raw predictions {run.raw} are not on this machine; "
-                           f"the selection cannot be regenerated here")
-    sel = list(csv.DictReader(run.selected.open(newline="")))
-    need = {"domain", "method", "sequence", "design_id"}
-    missing = need - set(sel[0] if sel else {})
-    # Columns the current select_sequences.py writes; older files predate them.
-    modern = {"window_id", "start_idx", "end_idx", "sequence_length",
-              "duplicate_count", "source_row", "selection_basis", "source_csv"}
-    if sel and (absent := modern - set(sel[0])):
-        rep.skip("select", f"{run.selected.name} uses the legacy schema "
-                           f"(no {', '.join(sorted(absent)[:3])}, ...); re-running select "
-                           f"reproduces the same sequences with more columns")
-    if missing:
-        rep.fail("select", f"{run.selected.name}: missing columns {sorted(missing)}")
+    if run.spec.builder.startswith("native"):
+        source = Path(run.spec.states_source or "")
+        if not source.is_absolute():
+            source = run.root / source
+        rep.skip("select", "native sequences come from the conformations; "
+                           f"source {'present' if source.exists() else 'MISSING'}: {source}")
     else:
-        bad_method = {r["method"] for r in sel} - {run.method}
-        domains = {r["domain"] for r in sel}
-        msg = f"{len(sel)} sequences over {len(domains)} domains"
-        if bad_method:
-            rep.fail("select", f"{msg}; unexpected method labels {sorted(bad_method)}")
+        # Only a design run has a selected-sequence CSV to check.
+        if not run.selected.exists():
+            rep.fail("select", f"missing {run.selected}")
+            return rep
+        if run.spec.raw_csv and not run.raw.exists():
+            rep.skip("select", f"raw predictions {run.raw} are not on this machine; "
+                               f"the selection cannot be regenerated here")
+        sel = list(csv.DictReader(run.selected.open(newline="")))
+        need = {"domain", "method", "sequence", "design_id"}
+        missing = need - set(sel[0] if sel else {})
+        # Columns the current select_sequences.py writes; older files predate them.
+        modern = {"window_id", "start_idx", "end_idx", "sequence_length",
+                  "duplicate_count", "source_row", "selection_basis", "source_csv"}
+        if sel and (absent := modern - set(sel[0])):
+            rep.skip("select", f"{run.selected.name} uses the legacy schema "
+                               f"(no {', '.join(sorted(absent)[:3])}, ...); re-running select "
+                               f"reproduces the same sequences with more columns")
+        if missing:
+            rep.fail("select", f"{run.selected.name}: missing columns {sorted(missing)}")
         else:
-            rep.ok("select", msg)
+            bad_method = {r["method"] for r in sel} - {run.method}
+            domains = {r["domain"] for r in sel}
+            msg = f"{len(sel)} sequences over {len(domains)} domains"
+            if bad_method:
+                rep.fail("select", f"{msg}; unexpected method labels {sorted(bad_method)}")
+            else:
+                rep.ok("select", msg)
 
     # --- build ------------------------------------------------------------
     if not run.packages_manifest.exists():
@@ -714,7 +744,9 @@ def main() -> None:
     add_selector(sp)
     sp.add_argument("--stage", choices=LOCAL_STAGES, help="run exactly this stage")
     sp.add_argument("--through", choices=LOCAL_STAGES,
-                    help="run from the beginning through this stage")
+                    help=f"run from the beginning through this stage "
+                         f"(default {DEFAULT_THROUGH}; unpack and score need the "
+                         f"cluster results, so ask for them explicitly)")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_run)
 

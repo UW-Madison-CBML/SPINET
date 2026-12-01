@@ -1,12 +1,14 @@
 # BioEmu ensemble benchmark
 
-Does a designed sequence fold into an ensemble that behaves like the native one?
+Do designed sequences give BioEmu ensembles with properties like those of the
+native sequence?
 
 For every domain this pipeline samples a structural ensemble with
 [BioEmu](https://github.com/microsoft/bioemu) v1.1 from the **native** sequence
 and from each **designed** sequence, then compares the designed ensemble with
 the native ensemble of the same domain. Nothing is selected by AF3 or any other
-score: every candidate sequence is sampled, and every candidate counts.
+score: every candidate is sampled, and candidates are averaged within a domain
+after quality filtering.
 
 It is model-agnostic. Any inverse-folding method that can emit one CSV of
 designed sequences can be added with one command and one row in a config file.
@@ -59,9 +61,13 @@ Re-running `analyze` after adding a model only computes the new one.
 published runs used.
 
 ```bash
-./bench.sh prepare mymodel /path/to/mymodel_selected.csv
+./bench.sh prepare mymodel /path/to/mymodel_selected.csv \
+  --container-image osdf:///path/to/your/bioemu.sif
 cd runs/mymodel_top50_500 && condor_submit sample.sub
 ```
+
+Without `--container-image` it falls back to the staging path this project used,
+which is readable only from that account; see [Container](#container).
 
 Extra flags are passed through, so `./bench.sh prepare mymodel in.csv --samples 100`
 overrides the default. The equivalent long form is:
@@ -135,10 +141,11 @@ stable.
 ### Sequence IDs are reproducible
 
 `prepare.py` builds `{model}__{domain}__{design_id}__r{index:05d}`, where
-`index` is the position in the *ordered, filtered* row list. With `--top50` the
-order comes from the cohort file, **not** from the order of rows in your CSV.
-That is what makes the IDs stable across machines and re-runs, so do not re-sort
-the cohort file between runs you intend to compare.
+`index` is the position in the ordered, filtered row list. `--top50` orders the
+domains by the cohort file; **candidates within a domain keep the order of your
+CSV**. IDs are therefore reproducible as long as both the cohort file and the
+input row order are unchanged, which is what re-running an existing comparison
+needs. Do not re-sort either between runs you intend to compare.
 
 ---
 
@@ -260,14 +267,10 @@ Then stage it somewhere your scheduler can reach and pass that location to
 `prepare.py --container-image`. The image is about 6.7 GB, so the recipe is
 shipped and the image is not.
 
-> **The recipe is not a byte-exact reproduction of the image the published runs
-> used.** That image was built from an unpinned recipe in November 2026;
-> `bioemu.def` pins the five packages that were read back out of it, but not
-> their transitive dependencies, and its base image is a mutable tag rather than
-> a digest. A rebuild gives you a working, closely matched sampler, not the same
-> bytes. To pin it properly, capture a lockfile from the image you actually ran
-> (`apptainer exec <sif> python3 -m pip freeze > bioemu.lock`) and install from
-> that instead.
+The recipe pins the CUDA base image by digest and installs the package versions
+in `bioemu.lock`, captured with `pip freeze` from the image the published runs
+used. Validate a rebuilt image on a couple of sequences before sampling at
+scale.
 
 The published runs span six GPU models, not one, because `sample.sub` asks for
 compute capability 8.0 to 9.0 and takes whatever the pool offers:
@@ -337,6 +340,14 @@ Written to `multimodel_results/`: `summary_table.csv`,
 `matched_domain_model.csv`, `model_summary_matched.csv`,
 `diversity_domain_matched.csv`, `qc_sensitivity.csv`,
 `00_input_archive_audit.csv`, and the figures `01`-`07`.
+
+Filling `AF3_FILES` in the config cell adds the oracle diagnostics:
+`af3_oracle_winners.csv`, `af3_oracle_vs_bioemu.csv` (each AF3 winner joined to
+its BioEmu metrics on `domain + design_id + sequence`, so design IDs shared
+between model versions cannot cross) and `bo5_summary.csv`, which puts
+candidate-average, AF3-selected and BioEmu-selected side by side on the matched
+cohort. Both selections use the answer to choose, so they are diagnostics, never
+the headline.
 
 ---
 
