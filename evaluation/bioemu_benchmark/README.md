@@ -29,26 +29,53 @@ weights.
 
 ## Start here
 
-End to end from a sequence CSV. Two steps are manual on purpose and are marked.
+Run everything from this directory, and give external inputs absolute paths:
+`bench.sh` and the scripts resolve relative paths against their own location.
 
 ```bash
+cd evaluation/bioemu_benchmark
 pip install -r requirements-analysis.txt
+```
 
-# 1. one run per model, plus native: it is the reference every design is
-#    compared against, so it is not optional
-./bench.sh prepare native  /path/to/native_selected.csv
-./bench.sh prepare mymodel /path/to/mymodel_selected.csv
+**On the submit node.** One run per design model, plus `native`: it is the
+reference every design is compared against, so it is not optional.
 
-# 2. MANUAL: the cluster round trip, once per run
-cd runs/mymodel_top50_500 && condor_submit sample.sub
-#   ... wait, then download batch_*.tar.gz into comparisons/mymodel_top50_500/ ...
+```bash
+./bench.sh prepare native  /abs/path/native_selected.csv  --container-image osdf:///path/to/your/bioemu.sif
+./bench.sh prepare mymodel /abs/path/mymodel_selected.csv --container-image osdf:///path/to/your/bioemu.sif
 
-# 3. MANUAL: add one row per run to model_sources.csv
+# subshells, so you stay in this directory
+(cd runs/native_top50_500  && condor_submit sample.sub)
+(cd runs/mymodel_top50_500 && condor_submit sample.sub)
+```
 
-# 4. metrics and tables
+**Back here, once the jobs finish.** Collect every run you submitted, native
+included:
+
+```bash
+mkdir -p comparisons/native_top50_500 comparisons/mymodel_top50_500
+rsync -av "USER@HOST:~/<project>/runs/native_top50_500/outputs/batch_*.tar.gz"  comparisons/native_top50_500/
+rsync -av "USER@HOST:~/<project>/runs/mymodel_top50_500/outputs/batch_*.tar.gz" comparisons/mymodel_top50_500/
+```
+
+Add one row per run to `model_sources.csv`, for example:
+
+```csv
+run_folder,model,label,selected_csv
+mymodel_top50_500,mymodel,MyModel,mymodel_selected.csv
+```
+
+Then:
+
+```bash
 ./bench.sh analyze
 ./bench.sh notebook        # then Run All
 ```
+
+`native_selected.csv` is the selection the AF3 workflow writes; see
+[../af3_pullback_workflow_v2/README.md](../af3_pullback_workflow_v2/README.md).
+A smoke test before committing a GPU budget: prepare two sequences with
+`--samples 20`, submit, download, and run `./bench.sh analyze` on just those.
 
 Sampling needs a Linux GPU and the container; everything else runs on a laptop.
 Re-running `analyze` after adding a model only computes the new one.

@@ -24,11 +24,16 @@ pip install -r requirements-analysis.txt
 ```
 
 It also imports `dynamicmpnn`, which writes the AF3 input JSONs and template
-CIFs and is normally a sibling checkout rather than an installed package:
+CIFs. It is a separate project, not vendored here:
 
 ```bash
-export DYNAMICMPNN_SRC=/path/to/DynamicMPNN/src   # only if it is not ../../../DynamicMPNN/src
+git clone https://github.com/Alex-Abrudan/DynamicMPNN.git   # beside this repository
+export DYNAMICMPNN_SRC=/path/to/DynamicMPNN/src             # only if it is elsewhere
 ```
+
+`pipeline.py` looks for `../../../DynamicMPNN/src` by default and refuses to
+build if neither that nor `DYNAMICMPNN_SRC` resolves. `pip install -e
+/path/to/DynamicMPNN` works too.
 
 For the decoy baseline only, two external binaries:
 
@@ -42,24 +47,48 @@ only; download `af3.bin.zst` yourself from
 `https://storage.googleapis.com/alphafold3/af3.bin.zst` (see
 [Model weights](#model-weights) for why it is not in this repository).
 
-Inputs that are not in the repository because they are data: `raw_sequences_csv/`
-(one CSV of designed sequences per method), `split/` (the topology split) and the
-conformation tarballs that `shared_<T>/` is built from.
+Inputs are data and are not in the repository. The minimum tree before you
+start, with everything else generated:
+
+```
+af3_pullback_workflow_v2/
+  raw_sequences_csv/mymodel_320.csv   designed sequences, one CSV per method
+  split/mdcath_320_0_topology_split.csv   optional, restricts to the test split
+  ../full_pca/*.tar.gz                conformations, or your own my_states/
+```
+
+`raw_sequences_csv/*.csv` needs a domain column, a sequence column and the
+window bounds; `select_sequences.py --help` lists the overrides if your columns
+are named differently. `methods.csv` already carries one row per method used in
+the paper, so those names show what a row looks like.
 
 ## Start here
+
+Run everything from this directory, and give external inputs absolute paths:
+`run.sh` and `pipeline.py` resolve relative paths against the workflow root.
+
+```bash
+cd evaluation/af3_pullback_workflow_v2
+```
 
 End to end for one new method. Three steps are manual on purpose and are marked.
 
 ```bash
 # 0. once per temperature: conformations -> shared_<T>/
-#    five PDBs per domain, however you chose them
+#    five PDBs per domain, however you chose them.
+#    --export-selected is what lets the native decoy run reuse these sequences.
 python build_native_pullback_batch.py \
-  --states-dir my_states --temperature 320 --out af3_batch_320_native
+  --states-dir my_states --temperature 320 \
+  --export-selected selected/native_320_selected.csv \
+  --out af3_batch_320_native
 python prepare_shared_pullback_assets.py \
   --source-batch af3_batch_320_native --temperature 320 \
   --out shared_320 --hardlink-references
 
-# 1. MANUAL: add one row for your method to methods.csv
+# 1. MANUAL: add one row for your method to methods.csv.
+#    If you used --states-dir above, also change the native row's
+#    builder to native_dir and states_source to my_states, or ./run.sh native
+#    will rebuild from a different conformation source than step 0 used.
 
 # 2. select sequences, package them, write the queue file
 ./run.sh mymodel --through queue
@@ -87,8 +116,8 @@ a `native` run scored the same way to compare against.
 The cluster round trip stays manual because it moves gigabytes and submits
 hundreds of GPU jobs. The `methods.csv` row stays manual because a model label
 has to be declared, not guessed — see
-[Why the run folder decides the label](#why-the-run-folder-decides-the-label)
-in the BioEmu module for what silent guessing costs.
+[Why the run folder decides the label](../bioemu_benchmark/README.md#why-the-run-folder-decides-the-label)
+for what silent guessing costs.
 
 ## Use the driver, not the raw commands
 
