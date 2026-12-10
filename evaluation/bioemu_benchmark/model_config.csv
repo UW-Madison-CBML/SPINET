@@ -1,0 +1,11 @@
+model,label,selected_csv,reuse_run
+native,Native,native_320_selected.csv,
+spinet_old,SPINET,sheaf_320_selected.csv,
+spinet_no_order_v2,SPINET no-order,spinet_no_order_v2_320_selected.csv,
+dynamicmpnn,DynamicMPNN,dynamicmpnn_320_selected.csv,
+proteinmpnn,ProteinMPNN,proteinmpnn_320_selected.csv,
+adflip,ADFlip,adflip_320_selected.csv,
+pifold,PiFold,pifold_320_selected.csv,
+scfold,ScFold,scfold_320_selected.csv,
+gvp,GVP,gvp_320_selected.csv,
+mapdiff,MapDiff,mapdiff_320_selected.csv,

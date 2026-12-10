@@ -155,6 +155,72 @@ Adding a model later is cheap: drop its archives in, add its row, re-run
 
 ---
 
+## Running everything as one DAG on CHTC
+
+`bioemu_dag.sh` runs sampling, analysis and the notebook as a single HTCondor
+DAG, for any number of models, entirely on CHTC. Nothing needs installing on
+the access point beyond its system Python.
+
+```bash
+./bioemu_dag.sh run    models.csv exp1      # build dags/exp1/ and submit it
+./bioemu_dag.sh status exp1                 # progress, failed attempts, per-model verdicts
+./bioemu_dag.sh submit exp1                 # after a failure: resumes from the rescue DAG
+./bioemu_dag.sh prep   models.csv exp1      # build only, to inspect before submitting
+```
+
+`models.csv` has one row per model. A row with `selected_csv` is sampled; a row
+with `reuse_run` analyses an earlier run's `outputs/` without sampling it again.
+Reuse is how to keep one native reference across experiments, since BioEmu
+sampling is stochastic. Exactly one row must be `native`. Relative paths are
+resolved against the config's directory.
+
+```csv
+model,label,selected_csv,reuse_run
+native,Native,,/abs/path/dags/exp0/runs/native_top50_500
+mymodel,MyModel,mymodel_320_selected.csv,
+```
+
+Flags after the name go to `dag_prep.py` (`./dag_prep.py -h` lists them), e.g.
+`--samples`, `--min-yield`, `--shard-size`, `--min-samples`, `--excluded-domains`.
+`model_sources.csv` for the run is generated from the config inside the
+workspace, so it cannot disagree with what was sampled.
+
+### What the DAG does
+
+```
+S_<model>_<chunk>   GPU, one per chunk     prepare.py --queue-mode node; RETRY 2.
+                                           After the last retry a failure is
+                                           recorded in ledger/ and tolerated.
+C_<model>           NOOP + collect.sh      fails the model if fewer than
+                                           --min-yield of its chunks succeeded;
+                                           stages its archives into shards
+A_<shard>           CPU, per shard         analyze.py --stage ensembles; starts as
+                                           soon as its own model has finished
+MERGE               CPU                    analyze.py --stage compare
+REPORT              CPU                    benchmark.ipynb, executed headless
+```
+
+One node per chunk means a retry costs one GPU job, not a model's whole
+cluster. Archives are named `batch_<chunk>.tar.gz`, so a retry replaces the
+failed attempt instead of leaving a second archive behind; `analyze.py`
+also refuses duplicate sequence IDs and ignores ensembles whose `status.txt` is
+not `success`.
+
+CPU jobs run in `docker://python:3.11-slim` and pip-install the pinned
+`dag_scripts/*_requirements.txt` into the job sandbox (`--cpu-image` changes it;
+an image that already has the packages skips the install).
+
+### Where the results are
+
+```
+dags/<name>/analysis/            analyze.py output (ensemble_summary.csv, candidate_vs_native.csv, ...)
+dags/<name>/report/              multimodel_results/, benchmark_executed.ipynb and .html
+dags/<name>/collect/<run>.txt    per-model yield and failed chunks
+dags/<name>/runs/<run>/          prepare.py output, GPU logs and archives
+```
+
+A small end-to-end test lives in `test_dag/` (see its README).
+
 ## Input format
 
 A CSV with `domain`, `design_id` and `sequence`. One row is one designed
@@ -344,6 +410,9 @@ model you intend to compare.
 | file | role |
 |---|---|
 | `bench.sh` | front end: `prepare`, `analyze`, `notebook` |
+| `bioemu_dag.sh` | front end for the DAG: `run`, `prep`, `submit`, `status` |
+| `dag_prep.py` | builds a DAG workspace from a model config |
+| `dag_scripts/` | POST scripts, CPU job scripts and requirement pins the DAG uses |
 | `prepare.py` | build one HTCondor run from a selected-sequence CSV |
 | `worker.py` | GPU-side sampling for one chunk, with ensemble verification |
 | `run.sh` | HTCondor job executable, copied into each run directory |

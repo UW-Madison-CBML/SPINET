@@ -1,0 +1,21 @@
+# Submitted by test.sh from this directory.
+universe = vanilla
+
+executable = analyze.sh
+transfer_input_files = ../analyze.py, test_sources.csv, comparisons
+
+container_image = pelican://chtc.wisc.edu/researchdrive/dbhaskar3/CHTC/sheaf_protein_dynamics/bioemu1_haiku015.sif
+
+request_cpus = 1
+request_memory = 4GB
+request_disk = 20GB
+
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT
+transfer_output_files = analysis.tar.gz
+
+log = logs/analyze_$(Cluster).log
+output = logs/analyze_$(Cluster).out
+error = logs/analyze_$(Cluster).err
+
+queue

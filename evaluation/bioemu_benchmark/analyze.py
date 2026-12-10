@@ -6,6 +6,18 @@ Each ``batch_*.tar.gz`` is read in place. Per-sequence vectors are cached under
 ``<out>/per_sequence`` so re-running is cheap, and the cache records the analysis
 settings so results computed with different settings are never mixed.
 
+Stages
+------
+``--stage all`` (the default) does everything in one process, as before. The DAG
+splits it so no single job has to receive every archive:
+
+``--stage ensembles``  archives -> per-sequence cache, ensemble_summary.csv,
+                       failures.csv, label_audit.csv. One job per shard.
+``--stage compare``    ``--shards`` (the --out of each ensembles job) -> merged
+                       per-sequence cache and every CSV. Reads no archives.
+
+Both paths produce the same files.
+
 Model labels
 ------------
 The model label decides which ensembles are compared with which, so it has to be
@@ -149,6 +161,13 @@ def read_one_archive(archive, out, args, model_map, conflicts):
                       prefix + "/ensemble/samples.xtc"]
             try:
                 meta = json.load(tf.extractfile(names[mname]))
+                # worker.py writes "success" only after loading the ensemble;
+                # anything else is a failed sample, even if files were written.
+                status_name = prefix + "/status.txt"
+                if status_name in names:
+                    status = tf.extractfile(names[status_name]).read().decode().strip()
+                    if status != "success":
+                        raise ValueError(f"worker status: {status}")
                 if any(n not in names for n in needed):
                     raise ValueError("Missing PDB or XTC")
 
@@ -188,6 +207,9 @@ def read_one_archive(archive, out, args, model_map, conflicts):
                     # relative to whatever directory wrote it, so a cache that is
                     # moved or reused from another --out would point nowhere.
                     record["vector_path"] = str(path)
+                    # The archive this entry was read from now, not the one
+                    # that first wrote the cache.
+                    record["archive"] = str(archive)
                     entries.append(record)
                     print(f"CACHED {sid}", flush=True)
                     continue
@@ -305,35 +327,42 @@ def compare(rows, out: Path) -> None:
           f"{len(per_domain)} domain-model summaries")
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--archive-dir", required=True, type=Path,
-                   help="Directory holding one subdirectory per run, "
-                        "each with batch_*.tar.gz")
-    p.add_argument("--out", default=Path("analysis"), type=Path)
-    p.add_argument("--cutoff", type=float, default=0.8, help="Ca contact cutoff in nm")
-    p.add_argument("--sequence-separation", type=int, default=4)
-    p.add_argument("--pair-rmsd-n", type=int, default=500,
-                   help="Conformations used for the pairwise-RMSD summary. "
-                        "Published results used 500.")
-    p.add_argument("--model-map", default=str(HERE / "model_sources.csv"),
-                   help="CSV mapping run_folder to model. Pass an empty string "
-                        "to trust metadata.json instead (not recommended).")
-    p.add_argument("--allow-unmapped-runs", action="store_true",
-                   help="Process run folders absent from --model-map instead of "
-                        "failing. Off by default so stray pilot runs cannot "
-                        "quietly enter a comparison.")
-    args = p.parse_args()
+def settings_of(args) -> dict:
+    return {"cutoff": args.cutoff, "sequence_separation": args.sequence_separation,
+            "pair_rmsd_n": args.pair_rmsd_n}
 
-    root, out = args.archive_dir, args.out
-    (out / "per_sequence").mkdir(parents=True, exist_ok=True)
 
+def csv_read(path: Path) -> list:
+    if not path.is_file():
+        return []
+    with path.open(newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def check_unique_sequences(records) -> None:
+    """One sequence_id must come from one archive. A duplicate (a retried job
+    whose earlier archive was kept, or the same run copied twice) would give a
+    domain two native references, which compare() skips without failing, or
+    count a design candidate twice."""
+    where = defaultdict(list)
+    for r in records:
+        if not r.get("error") and r.get("sequence_id"):
+            where[r["sequence_id"]].append(r.get("archive", "?"))
+    dupes = {sid: a for sid, a in where.items() if len(a) > 1}
+    if dupes:
+        lines = [f"  {sid}: {', '.join(a)}" for sid, a in sorted(dupes.items())[:20]]
+        raise SystemExit(f"{len(dupes)} sequence IDs appear in more than one "
+                         "archive:\n" + "\n".join(lines)
+                         + "\nRemove the stale archives and re-run.")
+
+
+def run_ensembles(args, out, model_map):
+    """Archives under --archive-dir -> records, audit rows, conflicts."""
+    root = args.archive_dir
     archives = sorted(root.rglob("batch_*.tar.gz"))
     if not archives:
         raise SystemExit(f"No batch_*.tar.gz files under {root}")
 
-    model_map = load_model_map(args.model_map or None)
     folders = sorted({run_folder_of(a, root) or "" for a in archives})
     if model_map is not None:
         unmapped = [f for f in folders if f and f not in model_map]
@@ -358,21 +387,6 @@ def main() -> None:
             records.append({"archive": str(f), "error": repr(ex)})
             print(f"FAILED archive {f}: {ex}", flush=True)
 
-    # A model label reached from two different run folders means two separate
-    # experiments would be averaged together. Never continue past that.
-    seen = defaultdict(set)
-    for r in records:
-        if r.get("model") and r.get("run_folder"):
-            seen[r["model"]].add(r["run_folder"])
-    collisions = {m: sorted(v) for m, v in seen.items() if len(v) > 1}
-    if collisions:
-        lines = [f"  {m}: {', '.join(v)}" for m, v in sorted(collisions.items())]
-        raise SystemExit(
-            "Model labels reached from more than one run folder:\n"
-            + "\n".join(lines)
-            + "\nThese ensembles would be averaged together. Fix the run folders "
-              "or give each one its own model in --model-map.")
-
     audit = []
     for f in folders:
         if not f:
@@ -387,8 +401,108 @@ def main() -> None:
             "metadata_models": "|".join(sorted({r.get("metadata_model", "")
                                                 for r in rows_here if not r.get("error")})),
         })
-    csv_write(out / "label_audit.csv", audit)
+    return records, audit, conflicts
 
+
+def gather_shards(args, out, model_map):
+    """--shards (each the --out of an ensembles job) -> records, audit rows,
+    conflicts, with every per-sequence file copied into <out>/per_sequence."""
+    settings = settings_of(args)
+    records, audit, conflicts = [], [], []
+    for shard in args.shards:
+        if not (shard / "per_sequence").is_dir():
+            raise SystemExit(f"{shard}: not an ensembles-stage output (no per_sequence/)")
+        for info in sorted((shard / "per_sequence").glob("*.json")):
+            cached = json.loads(info.read_text())
+            if cached.get("settings") != settings:
+                raise SystemExit(f"{info}: computed with {cached.get('settings')}, "
+                                 f"not {settings}")
+            record = cached["record"]
+            vectors = info.with_suffix(".npz")
+            dest = out / "per_sequence" / vectors.name
+            shutil.copy2(vectors, dest)
+            shutil.copy2(info, dest.with_suffix(".json"))
+            record["vector_path"] = str(dest)
+            folder = record.get("run_folder", "")
+            if model_map and folder in model_map:
+                record["model"] = model_map[folder][0]
+            records.append(record)
+        records.extend(csv_read(shard / "failures.csv"))
+        audit.extend(csv_read(shard / "label_audit.csv"))
+        conflicts.extend(csv_read(shard / "label_conflicts.csv"))
+    # One audit row per run folder, as --stage all writes it, however many
+    # shards the folder was split across.
+    merged = {}
+    for row in audit:
+        m = merged.setdefault(row["run_folder"], {
+            "run_folder": row["run_folder"], "mapped_model": row.get("mapped_model", ""),
+            "n_archives": 0, "n_ensembles": 0, "n_errors": 0, "metadata_models": set()})
+        for k in ("n_archives", "n_ensembles", "n_errors"):
+            m[k] += int(row.get(k) or 0)
+        m["metadata_models"].update(x for x in (row.get("metadata_models") or "").split("|") if x)
+    audit = [{**m, "metadata_models": "|".join(sorted(m["metadata_models"]))}
+             for _, m in sorted(merged.items())]
+    print(f"Gathered {sum(1 for r in records if not r.get('error'))} ensembles and "
+          f"{sum(1 for r in records if r.get('error'))} failures from "
+          f"{len(args.shards)} shards")
+    return records, audit, conflicts
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--stage", choices=("all", "ensembles", "compare"), default="all")
+    p.add_argument("--archive-dir", type=Path,
+                   help="Directory holding one subdirectory per run, "
+                        "each with batch_*.tar.gz (stages all and ensembles)")
+    p.add_argument("--shards", nargs="+", type=Path, default=[],
+                   help="Output directories of --stage ensembles jobs (stage compare)")
+    p.add_argument("--out", default=Path("analysis"), type=Path)
+    p.add_argument("--cutoff", type=float, default=0.8, help="Ca contact cutoff in nm")
+    p.add_argument("--sequence-separation", type=int, default=4)
+    p.add_argument("--pair-rmsd-n", type=int, default=500,
+                   help="Conformations used for the pairwise-RMSD summary. "
+                        "Published results used 500.")
+    p.add_argument("--model-map", default=str(HERE / "model_sources.csv"),
+                   help="CSV mapping run_folder to model. Pass an empty string "
+                        "to trust metadata.json instead (not recommended).")
+    p.add_argument("--allow-unmapped-runs", action="store_true",
+                   help="Process run folders absent from --model-map instead of "
+                        "failing. Off by default so stray pilot runs cannot "
+                        "quietly enter a comparison.")
+    args = p.parse_args()
+    if args.stage == "compare":
+        if not args.shards:
+            p.error("--stage compare needs --shards")
+    elif args.archive_dir is None:
+        p.error(f"--stage {args.stage} needs --archive-dir")
+
+    out = args.out
+    (out / "per_sequence").mkdir(parents=True, exist_ok=True)
+    model_map = load_model_map(args.model_map or None)
+
+    if args.stage == "compare":
+        records, audit, conflicts = gather_shards(args, out, model_map)
+    else:
+        records, audit, conflicts = run_ensembles(args, out, model_map)
+
+    # A model label reached from two different run folders means two separate
+    # experiments would be averaged together. Never continue past that.
+    seen = defaultdict(set)
+    for r in records:
+        if r.get("model") and r.get("run_folder"):
+            seen[r["model"]].add(r["run_folder"])
+    collisions = {m: sorted(v) for m, v in seen.items() if len(v) > 1}
+    if collisions:
+        lines = [f"  {m}: {', '.join(v)}" for m, v in sorted(collisions.items())]
+        raise SystemExit(
+            "Model labels reached from more than one run folder:\n"
+            + "\n".join(lines)
+            + "\nThese ensembles would be averaged together. Fix the run folders "
+              "or give each one its own model in --model-map.")
+    check_unique_sequences(records)
+
+    csv_write(out / "label_audit.csv", audit)
     if conflicts:
         csv_write(out / "label_conflicts.csv", conflicts)
         by_folder = defaultdict(int)
@@ -401,7 +515,8 @@ def main() -> None:
 
     csv_write(out / "ensemble_summary.csv", records)
     csv_write(out / "failures.csv", [r for r in records if r.get("error")])
-    compare(records, out)
+    if args.stage != "ensembles":
+        compare(records, out)
     print("Done. Output:", out.resolve())
 
 

@@ -10,3 +10,5 @@ figures/
 *.log
 .DS_Store
 benchmark_executed.ipynb
+logs/
+dags/

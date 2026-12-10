@@ -1,0 +1,8 @@
+# Report job (benchmark.ipynb, executed headless). Versions match bioemu.lock
+# where the package is in it.
+numpy==2.2.6
+pandas==2.3.3
+matplotlib==3.10.9
+seaborn==0.13.2
+nbconvert==7.16.6
+ipykernel==6.29.5
