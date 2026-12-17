@@ -682,8 +682,8 @@ def main(index_path, h5_path, use_pdbs=False):
     test_sampler = AvgLogitsBatchSampler(test_raw)
     print(len(val_sampler.batches))
     print(len(test_sampler.batches))
-    assert all(len(b) > 0 for b in val_sampler.batches))
-    assert all(len(b) > 0 for b in test_sampler.batches))
+    assert all(len(b) > 0 for b in val_sampler.batches)
+    assert all(len(b) > 0 for b in test_sampler.batches)
 
 
     train_dataset = gvp.data.ProteinGraphDataset(train_raw)
