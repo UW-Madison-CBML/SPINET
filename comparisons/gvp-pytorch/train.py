@@ -588,7 +588,7 @@ class AvgLogitsBatchSampler(data.BatchSampler):
 
 
 def main(index_path, h5_path, use_pdbs=False):
-    step = 16
+    step = 1
 
     wandb.login(key=os.getenv("WANDB_KEY"))
     run = wandb.init(
@@ -677,7 +677,7 @@ def main(index_path, h5_path, use_pdbs=False):
     val_node_counts = [len(s['seq']) for s in val_raw]
     test_node_counts = [len(s['seq']) for s in test_raw]
 
-    train_sampler = gvp.data.BatchSampler(train_node_counts, max_nodes=3000)
+    train_sampler = gvp.data.BatchSampler(train_node_counts, max_nodes=10000)
     val_sampler = AvgLogitsBatchSampler(val_raw)
     test_sampler = AvgLogitsBatchSampler(test_raw)
 
