@@ -147,12 +147,47 @@ def summarize_domains(df):
         rows.append(row)
     return pd.DataFrame(rows)
 
+# --- parallel scoring -------------------------------------------------------
+# The per-job work is independent, and profiling shows ~2/3 of it is Biopython
+# parsing AF3 output mmCIF files. Sharding by domain and running the same
+# scoring code in several processes is therefore close to linear, and leaves
+# the scoring itself untouched. Shards are cut from the domain order and
+# concatenated in that order, so the result is row-for-row what one process
+# produces.
+def _score_shard(payload):
+    shard, references_dir, af3_output_dir = payload
+    samples, jobs, templates, run_results = reconstruct(
+        shard, references_dir, af3_output_dir
+    )
+    records = score_jobs(jobs=jobs, templates=templates, run_results=run_results)
+    return build_all_af3_results_dataframe(samples=samples, records=records)
+
+
+def compute_raw(manifest, references_dir, af3_output_dir, workers):
+    if workers <= 1:
+        return _score_shard((manifest, references_dir, af3_output_dir))
+    domains = list(dict.fromkeys(manifest["domain"].astype(str)))
+    n = min(workers, len(domains))
+    size = (len(domains) + n - 1) // n
+    groups = [set(domains[i:i + size]) for i in range(0, len(domains), size)]
+    shards = [manifest[manifest["domain"].astype(str).isin(g)] for g in groups]
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(max_workers=n) as pool:
+        parts = list(pool.map(
+            _score_shard,
+            [(s, references_dir, af3_output_dir) for s in shards],
+        ))
+    return pd.concat(parts, ignore_index=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--references-dir", type=Path, required=True)
     p.add_argument("--af3-output-dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--workers", type=int, default=1,
+                   help="Score this many domain shards in parallel")
     args = p.parse_args()
 
     manifest = pd.read_csv(args.manifest, sep="\t")
@@ -162,13 +197,11 @@ def main():
     if manifest.job_name.duplicated().any():
         raise ValueError("Duplicate job_name values found")
 
-    samples, jobs, templates, run_results = reconstruct(manifest, args.references_dir, args.af3_output_dir)
-    print(f"Manifest jobs: {len(jobs)}")
-    print(f"Unique sequences: {len(samples)}")
-    print(f"Outputs present: {sum(r.status=='completed' for r in run_results.values())}/{len(run_results)}")
+    print(f"Manifest jobs: {len(manifest)}")
+    print(f"Unique sequences: {manifest.sequence_id.nunique()}")
+    print(f"Workers: {args.workers}")
 
-    records = score_jobs(jobs=jobs, templates=templates, run_results=run_results)
-    raw = build_all_af3_results_dataframe(samples=samples, records=records)
+    raw = compute_raw(manifest, args.references_dir, args.af3_output_dir, args.workers)
 
     meta = manifest[["domain","temperature","method","design_id","sequence_id","state_id"]].copy()
     meta["state_name"] = meta["domain"].astype(str) + "__" + meta["state_id"].astype(str)

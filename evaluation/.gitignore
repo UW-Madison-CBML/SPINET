@@ -1,0 +1,6 @@
+# Working data directories, none of which belong in the repository.
+BioEmu/
+full_pca/
+full_pca_450/
+pca_selection/
+AF3_template_free_v1/

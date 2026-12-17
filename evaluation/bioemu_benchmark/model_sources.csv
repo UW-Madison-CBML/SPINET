@@ -1,0 +1,11 @@
+run_folder,model,label,selected_csv
+native_top50_500,native,Native,native_320_selected.csv
+spinet_old_top50_500,spinet_old,SPINET,sheaf_320_selected.csv
+spinet_no_order_v2_top50_500,spinet_no_order_v2,SPINET no-order,spinet_no_order_v2_320_selected.csv
+dynamicmpnn_old_top50_500,dynamicmpnn,DynamicMPNN,dynamicmpnn_320_selected.csv
+proteinmpnn_top50_500,proteinmpnn,ProteinMPNN,proteinmpnn_320_selected.csv
+adflip_top50_500,adflip,ADFlip,adflip_320_selected.csv
+pifold_top50_500,pifold,PiFold,pifold_320_selected.csv
+scfold_top50_500,scfold,ScFold,scfold_320_selected.csv
+gvp_top50_500,gvp,GVP,gvp_320_selected.csv
+mapdiff_top50_500,mapdiff,MapDiff,mapdiff_320_selected.csv

@@ -28,7 +28,8 @@ from torch.profiler import profile, ProfilerActivity, record_function
 import h5py
 #from rgnn import RGNN
 from torch.utils.data import BatchSampler
-
+from datetime import datetime
+#datetime.today().strftime('%Y-%m-%d')
 
 class ProteinSampler(BatchSampler):
     def __init__(self, dataset, num_nodes, rng=None):
@@ -273,16 +274,18 @@ def train_residue_classifier(args_dict):
     val_ratio = 0.15
     test_ratio = 0.15
     num_nodes = 3000 # GRU's can't do more than a batch of 2**16
-    hidden_dim = 64
+    hidden_dim = 128
     stalk_dim = 8
-    num_blocks = 4
+    num_blocks = 6
     masking_ratio = 1.0
     use_masking = masking_ratio < 1.0
     ablate_sheaves=args_dict["ablate_sheaves"]
     ablate_edge_features=args_dict["ablate_edge_features"]
     use_attention = not args_dict["ablate_attention"]
     num_heads = 4 if use_attention else 1
-    run_name = args_dict["run_name"]
+    run_name = args_dict["run_name"] + "_" + datetime.today().strftime('%Y-%m-%d')
+
+
     restriction_map_type=args_dict["restriction_map_type"]
     seed=42
     num_timesteps = 128
@@ -311,7 +314,7 @@ def train_residue_classifier(args_dict):
 
     torch.manual_seed(seed)
 
-    epsilon = (0.5 if ds_name=="atlas" else 5.0) # in Angstroms, atlas is in NM i.e. 10A
+    epsilon = (0.75 if ds_name=="atlas" else 7.5) # in Angstroms, atlas is in NM i.e. 10A
     torch_rng = torch.Generator(); torch_rng = torch_rng.manual_seed(seed)
     np_rng = np.random.default_rng(seed=seed)
 

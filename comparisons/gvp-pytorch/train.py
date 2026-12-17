@@ -574,8 +574,8 @@ class AvgLogitsBatchSampler(data.BatchSampler):
                 batches.append(batch)
         self.subsequence = subsequence 
         self.step = step
-        self.batches = [[batch[i:i+self.subsequence] for range(0,len(batch)-self.subsequence+1, self.step)] for batch in batches]
-        self.batches = [b for batch in batches for b in batch]# flatten
+        self.batches = [[batch[i:i+self.subsequence] for i in range(0,len(batch)-self.subsequence+1, self.step)] for batch in batches]
+        self.batches = [b for batch in self.batches for b in batch]# flatten
 
 
     def __iter__(self):
@@ -680,6 +680,11 @@ def main(index_path, h5_path, use_pdbs=False):
     train_sampler = gvp.data.BatchSampler(train_node_counts, max_nodes=10000)
     val_sampler = AvgLogitsBatchSampler(val_raw)
     test_sampler = AvgLogitsBatchSampler(test_raw)
+    print(len(val_sampler.batches))
+    print(len(test_sampler.batches))
+    assert all(len(b) > 0 for b in val_sampler.batches))
+    assert all(len(b) > 0 for b in test_sampler.batches))
+
 
     train_dataset = gvp.data.ProteinGraphDataset(train_raw)
     val_dataset = gvp.data.ProteinGraphDataset(val_raw)

@@ -1,0 +1,12 @@
+__pycache__/
+.ipynb_checkpoints/
+runs/
+archives/
+comparisons
+analysis*/
+multimodel_results/
+figures/
+*.tar.gz
+*.log
+.DS_Store
+benchmark_executed.ipynb
