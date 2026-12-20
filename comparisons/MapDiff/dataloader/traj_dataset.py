@@ -1,45 +1,5 @@
-"""MapDiff datasets over *every* MD frame, as featurized by data/graphs_from_traj.py.
-
-Two views of the same ``<split_dir>/<protein_id>/<group>__<frame:05d>.pt`` graphs (a protein's
-frames are pooled across every trajectory group the sheaf model uses for it, e.g. replicas):
-
-* `TrajFrames` -- one (protein, frame) graph per item, for **training**: each frame is just
-  another structure with the protein's sequence. Items are laid out protein by protein, so
-  `TrajFrames.sampler` can draw a fixed number of frames per protein per epoch (see
-  `lib/traj_frames.FramesPerProteinSampler`) instead of making one epoch = every frame.
-  Batches with the stock `CollatorDiff` / `CollatorIPAPretrain`, so it drops into train.py's
-  loaders unchanged.
-* `TrajEnsembles` -- one protein per item, all its frames, for **evaluation**: run the model on
-  every frame and average the logits across frames (`lib/traj_frames.average_frame_logits`).
-  Batch with `EnsembleCollator` at ``batch_size=1``; it hands back the frames pre-collated in
-  chunks so a 200-frame protein does not have to fit on the GPU at once.
-
-Like train.py's `split_file_ids`, the protein list comes from the split index
-(lib/dataset_splits.py), not from whatever directories exist, and proteins with no featurized
-frame are reported rather than silently skipped.
-
-Training::
-
-    train_set = TrajFrames(f'{root}/train/', train_ids, max_length=cfg.dataset.max_length)
-    train_loader = DataLoader(train_set, batch_size=B, num_workers=16, collate_fn=CollatorDiff(),
-                              sampler=train_set.sampler(frames_per_protein=4, seed=dataset_splits.SEED))
-
-`OnlineTrajFrames` / `OnlineTrajEnsembles` are the same two views without the .pt files: each
-frame is featurized (PDB -> DSSP -> `pdb2graph`) inside the DataLoader workers when it is drawn
-and then discarded, so every frame of every trajectory is available without the disk cost
-(~4 KB/residue/frame -- terabytes for mdCATH). See their docstrings.
-
-Evaluation (logits averaged across frames, then scored like eval_relaxed.py)::
-
-    test_set = TrajEnsembles(f'{root}/test/', test_ids, max_length=cfg.dataset.max_length)
-    loader = DataLoader(test_set, batch_size=1, collate_fn=EnsembleCollator(chunk_size=16))
-    for item in loader:
-        frame_logits = []
-        for g_batch, ipa_batch in item['chunks']:
-            logits, _ = model.mc_ddim_sample(g_batch.to(dev), ipa_batch.to(dev), diverse=True, step=ddim_steps)
-            frame_logits.append(logits.cpu())
-        mean_logits = average_frame_logits(torch.cat(frame_logits), item['num_frames'])  # (R, 20)
-        target = item['target']                                                           # (R,)
+"""MapDiff datasets over MD frames: one frame per item for training, one 128-frame window for scoring.
+The Online* classes featurize in the DataLoader workers, because saved graphs cost ~4 KB per residue per frame.
 """
 import bisect
 import os
@@ -64,15 +24,15 @@ except ImportError:
             break
     import traj_frames
 
-import relaxed_pdb  # lib/, on sys.path by now (flat copy in the job, or found above)
+import dataset_splits
+import relaxed_pdb  # from lib/, which the import above put on sys.path
 
 average_frame_logits = traj_frames.average_frame_logits
 
 
 def list_frame_files(protein_id, protein_dir, max_frames=None):
-    """Sorted ``(frame_key, path)`` pairs for one protein's featurized frames -- ``frame_key``
-    being ``(trajectory group, frame index)`` -- optionally thinned to ``max_frames`` evenly
-    spaced ones across all of its trajectories."""
+    """Sorted ``(frame_key, path)`` pairs for one protein, where ``frame_key`` is
+    ``(trajectory group, frame index)``."""
     if not os.path.isdir(protein_dir):
         return []
     keyed = sorted((traj_frames.parse_frame_filename(protein_id, f), f)
@@ -83,19 +43,15 @@ def list_frame_files(protein_id, protein_dir, max_frames=None):
 
 
 class TrajFrames(Dataset):
-    """One featurized MD frame per item.
+    """One featurized MD frame per item, read from saved .pt graphs.
+    ``windows=True`` also builds the 128-frame windows the sheaf model scores."""
 
-    ``protein_ids`` is the split (from lib/dataset_splits.py); ``max_length`` drops proteins
-    longer than that many residues, same as `large_dataset.Cath`; ``max_frames`` caps the
-    frames used per protein (evenly spaced) without re-featurizing.
-
-    Attributes: ``protein_ids`` (kept proteins, split order), ``frame_counts`` (frames per kept
-    protein, aligned), ``items`` (flat ``(protein_id, frame_key, path)``), ``list_IDs``
-    (``<protein_id>.pt`` per kept protein, the attribute train.py logs as the split manifest),
-    ``missing`` / ``too_long`` (dropped protein ids).
-    """
-
-    def __init__(self, split_dir, protein_ids, max_length=None, max_frames=None, verbose=True):
+    def __init__(self, split_dir, protein_ids, max_length=None, max_frames=None, verbose=True,
+                 windows=False):
+        if windows and max_frames is not None:
+            raise ValueError(
+                'windows=True needs every sheaf frame, so max_frames must be None. '
+                'Got max_frames {}'.format(max_frames))
         self.split_dir = split_dir
         self.protein_ids, self.frame_counts, self.items = [], [], []
         self.missing, self.too_long = [], []
@@ -114,13 +70,36 @@ class TrajFrames(Dataset):
             self.items.extend((protein_id, frame_key, path) for frame_key, path in frames)
 
         self.list_IDs = [f'{p}.pt' for p in self.protein_ids]
+        self.position_of = {(protein_id, frame_key): position
+                            for position, (protein_id, frame_key, _) in enumerate(self.items)}
+        self.windows, self.incomplete_windows = self._build_windows() if windows else ([], [])
         if verbose:
             print(f'{split_dir}: {len(self.protein_ids)} proteins, {len(self.items)} frames')
+            if windows:
+                print(f'{split_dir}: {len(self.windows)} windows of {dataset_splits.WINDOW_LEN} frames')
+            if self.incomplete_windows:
+                print(f'{split_dir}: dropped {len(self.incomplete_windows)} windows with a missing '
+                      f'frame: {self.incomplete_windows[:10]}')
             if self.missing:
                 print(f'{split_dir}: {len(self.missing)}/{len(protein_ids)} proteins have no featurized '
                       f'frame and are skipped: {self.missing}')
             if self.too_long:
                 print(f'{split_dir}: dropped {len(self.too_long)} proteins over max_length={max_length}')
+
+    def _build_windows(self):
+        by_group = {}
+        for protein_id, (group_name, frame_index), _ in self.items:
+            by_group.setdefault((protein_id, group_name), set()).add(frame_index)
+        kept, incomplete = [], []
+        for (protein_id, group_name), present in by_group.items():
+            length = max(present) + 1
+            if length < dataset_splits.WINDOW_LEN:
+                continue
+            for start in range(0, length - dataset_splits.WINDOW_LEN + 1, dataset_splits.WINDOW_STEP):
+                target = kept if all(start + i in present
+                                     for i in range(dataset_splits.WINDOW_LEN)) else incomplete
+                target.append((protein_id, (group_name, start)))
+        return kept, incomplete
 
     def __len__(self):
         return len(self.items)
@@ -133,23 +112,22 @@ class TrajFrames(Dataset):
         return graph
 
     def sampler(self, frames_per_protein=None, shuffle=True, seed=0):
-        """A `FramesPerProteinSampler` over this dataset: ``frames_per_protein`` random frames
-        of each protein per epoch (``None`` = every frame). Pass as ``DataLoader(sampler=...)``."""
+        """Draw ``frames_per_protein`` random frames of each protein per epoch.
+        Pass the result as ``DataLoader(sampler=...)``."""
         return traj_frames.FramesPerProteinSampler(self.frame_counts, frames_per_protein, shuffle, seed)
 
 
 class TrajEnsembles(Dataset):
-    """All of one protein's featurized frames per item: ``(protein_id, [graph, ...])``.
+    """One group of frames per item: a 128-frame window with ``windows=True``, else one protein.
+    It wraps a `TrajFrames`, so both agree on the proteins and frames they keep."""
 
-    Same arguments and drop rules as `TrajFrames` (it is built on one), so a `TrajEnsembles`
-    and a `TrajFrames` over the same split agree on the proteins and frames.
-    """
-
-    def __init__(self, split_dir, protein_ids, max_length=None, max_frames=None, verbose=True):
-        self.frames = TrajFrames(split_dir, protein_ids, max_length, max_frames, verbose)
+    def __init__(self, split_dir, protein_ids, max_length=None, max_frames=None, verbose=True,
+                 windows=False):
+        self.frames = TrajFrames(split_dir, protein_ids, max_length, max_frames, verbose, windows)
         self.protein_ids = self.frames.protein_ids
         self.frame_counts = self.frames.frame_counts
         self.list_IDs = self.frames.list_IDs
+        self.windows = self.frames.windows
         offsets, total = [], 0
         for n in self.frame_counts:
             offsets.append(total)
@@ -157,28 +135,22 @@ class TrajEnsembles(Dataset):
         self.offsets = offsets
 
     def __len__(self):
-        return len(self.protein_ids)
+        return len(self.windows) if self.windows else len(self.protein_ids)
 
     def __getitem__(self, index):
+        if self.windows:
+            protein_id, window_key = self.windows[index]
+            graphs = [self.frames[self.frames.position_of[(protein_id, key)]]
+                      for key in traj_frames.window_frame_keys(window_key)]
+            return protein_id, window_key, graphs
         start = self.offsets[index]
         graphs = [self.frames[i] for i in range(start, start + self.frame_counts[index])]
         return self.protein_ids[index], graphs
 
 
 class EnsembleCollator:
-    """Collate one `TrajEnsembles` item (use ``batch_size=1``) into model-ready chunks.
-
-    Returns a dict:
-
-    * ``name`` -- protein id
-    * ``frame_keys`` -- ``(trajectory group, frame index)`` of each graph, in order
-    * ``num_frames`` -- how many frames
-    * ``chunks`` -- list of ``(g_batch, ipa_batch)`` from `CollatorDiff`, each over at most
-      ``chunk_size`` consecutive frames (``None`` = one chunk). Concatenating the per-chunk
-      logits gives frame-major ``(num_frames * R, 20)`` rows, which is what
-      `average_frame_logits` expects.
-    * ``target`` -- ``(R,)`` native residue labels (identical for every frame)
-    """
+    """Collate one `TrajEnsembles` item into model-ready chunks. Use ``batch_size=1``.
+    The chunks stay in frame order, which is what `average_frame_logits` expects."""
 
     def __init__(self, chunk_size=None):
         self.chunk_size = chunk_size
@@ -187,13 +159,18 @@ class EnsembleCollator:
     def __call__(self, batch):
         if len(batch) != 1:
             raise ValueError('EnsembleCollator collates one protein at a time -- use batch_size=1')
-        protein_id, graphs = batch[0]
+        item = batch[0]
+        if len(item) == 3:
+            protein_id, window_key, graphs = item
+        else:
+            (protein_id, graphs), window_key = item, None
         lengths = {g.x.shape[0] for g in graphs}
         if len(lengths) != 1:
             raise ValueError(f'{protein_id}: frames disagree on residue count {sorted(lengths)}')
         size = self.chunk_size or len(graphs)
         return {
             'name': protein_id,
+            'window': window_key,
             'frame_keys': [(g.traj_group, int(g.frame_index)) for g in graphs],
             'num_frames': len(graphs),
             'chunks': [self.collate(graphs[i:i + size]) for i in range(0, len(graphs), size)],
@@ -201,16 +178,11 @@ class EnsembleCollator:
         }
 
 
-# ---------------------------------------------------------------------------
-# On-the-fly featurization: no graphs on disk
-# ---------------------------------------------------------------------------
+# On-the-fly featurization: no graphs on disk.
 
 def featurize_record(record):
-    """One `traj_frames.frame_record` -> raw `pdb2graph` graph (``None`` if it gives none).
-
-    Writes the frame to a temporary PDB, runs MapDiff's featurizer (DSSP included) on it and
-    deletes the PDB -- the same steps data/graphs_from_traj.py saves to disk."""
-    from data.generate_graph_cath import pdb2graph  # imported lazily: pulls in the CATH dataset code
+    """Turn one frame record into a raw `pdb2graph` graph, through a temporary PDB file."""
+    from data.generate_graph_cath import pdb2graph  # lazy: this import pulls in the CATH code
 
     fd, tmp_path = tempfile.mkstemp(suffix='.pdb')
     os.close(fd)
@@ -222,29 +194,16 @@ def featurize_record(record):
 
 
 class OnlineTrajFrames(Dataset):
-    """`TrajFrames` without the .pt files: item ``i`` is featurized from the trajectory store
-    when it is requested (in a DataLoader worker) and not kept.
-
-    Proteins and frames come from `traj_frames.TrajectoryStore.index` -- the sheaf model's frames
-    pooled across every trajectory group, thinned by ``stride`` / ``max_frames`` -- the same
-    set data/graphs_from_traj.py would write, so the two modes train on identical frames.
-
-    A frame DSSP/featurization fails on: with ``fallback=True`` (training) the next frames of
-    the same protein are tried instead, so a batch never comes back short; with
-    ``fallback=False`` (evaluation) the item is ``None`` and the ensemble just leaves that frame
-    out, as the on-disk pipeline skips it.
-
-    Attributes match `TrajFrames`: ``protein_ids``, ``frame_counts``, ``list_IDs``, ``missing``
-    (protein id -> reason it was dropped), plus ``offsets`` (first item of each protein).
-    """
+    """`TrajFrames` without the .pt files: a DataLoader worker featurizes each frame when asked.
+    It indexes the same frames data/graphs_from_traj.py would write, so both modes see one set."""
 
     MAX_FALLBACK = 8
 
     def __init__(self, h5_path, protein_ids, ds_name, max_length=None, max_frames=None, stride=1,
-                 fallback=True, verbose=True):
+                 fallback=True, verbose=True, windows=False):
         self.store = traj_frames.TrajectoryStore(h5_path)
         self.entries, self.missing = self.store.index(protein_ids, ds_name, stride=stride, max_frames=max_frames,
-                                                      max_length=max_length, verbose=verbose)
+                                                      max_length=max_length, verbose=verbose, windows=windows)
         self.store.close()  # reopened lazily in each worker
         self.protein_ids = [p for p in dict.fromkeys(protein_ids) if p in self.entries]
         self.frame_counts = [len(self.entries[p]['frames']) for p in self.protein_ids]
@@ -253,6 +212,13 @@ class OnlineTrajFrames(Dataset):
             self.offsets.append(total)
             total += n
         self._len = total
+        self.position_of = {}
+        for offset, protein_id in zip(self.offsets, self.protein_ids):
+            for j, frame_key in enumerate(self.entries[protein_id]['frames']):
+                self.position_of[frame_key] = offset + j
+        self.windows = [(protein_id, window_key)
+                        for protein_id in self.protein_ids
+                        for window_key in self.entries[protein_id].get('windows', ())]
         self.list_IDs = [f'{p}.pt' for p in self.protein_ids]
         self.fallback = fallback
         if verbose:
@@ -304,17 +270,8 @@ class OnlineTrajFrames(Dataset):
 
 
 class OnlineTrajEnsembles:
-    """Per-protein frame ensembles for evaluation, featurized on the fly -- an iterable that
-    stands in for ``DataLoader(TrajEnsembles(...), batch_size=1, collate_fn=EnsembleCollator(...))``.
-
-    Iterating yields one dict per protein, like `EnsembleCollator`'s, except that ``chunks`` is a
-    *generator*: each ``(g_batch, ipa_batch)`` of up to ``chunk_size`` frames is featurized by
-    ``num_workers`` DataLoader workers (chunks in parallel, in order) and only one protein's
-    chunks are ever held in memory. ``num_frames``, ``frame_keys`` and ``target`` are filled in
-    as the chunks are consumed, so read them *after* exhausting ``chunks`` (trainer.py's
-    `_eval_batches` and eval_relaxed.py do). Frames that failed to featurize are left out of
-    ``num_frames``; a protein with none left has ``num_frames == 0`` and no ``target``.
-    """
+    """An on-the-fly `TrajEnsembles` loader: it yields dicts like `EnsembleCollator`'s, but
+    ``chunks`` is a generator, so read ``num_frames``, ``frame_keys`` and ``target`` only after it."""
 
     def __init__(self, frames, chunk_size=8, num_workers=8):
         if frames.fallback:
@@ -326,12 +283,27 @@ class OnlineTrajEnsembles:
         self.protein_ids = frames.protein_ids
         self.frame_counts = frames.frame_counts
         self.list_IDs = frames.list_IDs
-        self.chunks_per_protein = [-(-n // self.chunk_size) for n in self.frame_counts]
+        self.windows = frames.windows
+        if self.windows:
+            n_chunks = -(-dataset_splits.WINDOW_LEN // self.chunk_size)
+            self.units = [(protein_id, window_key, n_chunks)
+                          for protein_id, window_key in self.windows]
+        else:
+            self.units = [(protein_id, None, -(-n // self.chunk_size))
+                          for protein_id, n in zip(self.protein_ids, self.frame_counts)]
+        self.chunks_per_protein = [n_chunks for _, _, n_chunks in self.units]
 
     def __len__(self):
-        return len(self.protein_ids)
+        return len(self.units)
 
     def _batches(self):
+        if self.windows:
+            for _, window_key in self.windows:
+                items = [self.frames.position_of[key]
+                         for key in traj_frames.window_frame_keys(window_key)]
+                for start in range(0, len(items), self.chunk_size):
+                    yield items[start:start + self.chunk_size]
+            return
         for offset, n in zip(self.frames.offsets, self.frame_counts):
             for start in range(0, n, self.chunk_size):
                 yield list(range(offset + start, offset + min(start + self.chunk_size, n)))
@@ -359,8 +331,8 @@ class OnlineTrajEnsembles:
         loader = DataLoader(self.frames, batch_sampler=list(self._batches()), num_workers=self.num_workers,
                             collate_fn=self._collate)
         stream = iter(loader)
-        for protein_id, n_chunks in zip(self.protein_ids, self.chunks_per_protein):
-            item = {'name': protein_id, 'num_frames': 0, 'frame_keys': []}
+        for protein_id, window_key, n_chunks in self.units:
+            item = {'name': protein_id, 'window': window_key, 'num_frames': 0, 'frame_keys': []}
             chunks = self._protein_chunks(stream, n_chunks, item)
             item['chunks'] = chunks
             yield item
@@ -369,8 +341,7 @@ class OnlineTrajEnsembles:
 
 
 def compute_marginal(frames, out_path, num_workers=8):
-    """Amino-acid marginal over ``frames``' proteins, one frame each -- what
-    data/graphs_from_traj.py's `compute_marginal` writes, without the saved graphs."""
+    """Write the amino-acid marginal over one frame of each protein."""
     first_frames = torch.utils.data.Subset(frames, frames.offsets)
     loader = DataLoader(first_frames, batch_size=1, num_workers=num_workers, collate_fn=lambda b: b[0])
     counts, used = torch.zeros(20), 0

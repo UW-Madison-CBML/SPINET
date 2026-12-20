@@ -1,13 +1,5 @@
-"""Overlaid onto a pristine PiFold checkout (see ../run_pifold.sh).
-
-Adds the ATLAS and MDCATH datasets, both served by `API.relaxed_dataset.RelaxedStructures`
--- from relaxed (deposited) PDB structures by default, or from one random MD trajectory frame
-per protein with `--structure_source frame`, or from *every* trajectory frame with
-`--structure_source traj` (API/traj_dataset.py: train on all frames, score by averaging logits
-across each protein's frames). They are trained and evaluated **separately** --
-one run each, `--data_name ATLAS` or `--data_name MDCATH` -- matching
-scripts/train_residue_classifier.py's `--ds-name`. Each has three disjoint splits (see
-lib/dataset_splits.py): 'test' is held out from training and from model selection.
+"""Adds the ATLAS and MDCATH datasets to PiFold's loader.
+Train and evaluate each dataset separately, one run per dataset.
 """
 import copy
 import os.path as osp
@@ -26,8 +18,7 @@ RELAXED_DATASETS = {'ATLAS': 'atlas', 'MDCATH': 'mdcath'}
 
 def load_data(data_name, method, batch_size, data_root, num_workers=8, **kwargs):
     if data_name in RELAXED_DATASETS and kwargs.get('structure_source') == 'traj':
-        # Every MD frame: train on all of them, score valid/test by averaging logits across
-        # each protein's frames (API/traj_dataset.py).
+        # Train on every MD frame; score valid/test one 128-frame window at a time.
         return load_traj_data(
             data_name, batch_size, data_root=data_root, num_workers=num_workers,
             frames_per_protein=kwargs.get('frames_per_protein'),
@@ -36,9 +27,6 @@ def load_data(data_name, method, batch_size, data_root, num_workers=8, **kwargs)
             index_csv=kwargs.get('index_csv') or None,
             traj_h5=kwargs.get('traj_h5') or None,
             max_length=kwargs.get('max_length', 500),
-            frame_stride=kwargs.get('frame_stride', 1),
-            max_frames=kwargs.get('max_frames'),
-            val_max_frames=kwargs.get('val_max_frames'),
             val_fold=kwargs.get('val_fold', 0),
             test_fold=kwargs.get('test_fold', 4),
         )

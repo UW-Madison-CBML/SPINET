@@ -1,46 +1,5 @@
-"""Hyperparameter sweep over DynamicMPNN's `k` -- the number of MD conformers the model
+"""Hyperparameter sweep over the number of MD conformers the model
 sees per protein -- on a single dataset (ATLAS by default).
-
-`k` is the one hyperparameter that is *about* the thing this comparison exists to measure:
-MapDiff and PiFold each see one static structure, DynamicMPNN sees an ensemble, and this
-sweep is what says how much of DynamicMPNN's recovery is bought by ensemble size and where
-that curve flattens. Everything else (splits, seed, epochs, lr, optimizer batch, scoring)
-is held fixed across the grid so `k` is the only thing that moves.
-
-This reuses comparisons/DynamicMPNN/train.py wholesale -- same preprocessing, same
-featurizer wiring, same `run_validation` metric set, same W&B keys -- and only adds the
-three things a sweep needs that a single run does not:
-
-  1. **Shared preprocessing.** The conformer *pool* (`build_processed_dataset`) is built
-     ONCE, at `--pool-size` = max(grid), and every k draws its k conformers out of that same
-     pool. Rebuilding it per k would repeat the O(n_frames^2) pairwise-TM pass for nothing,
-     and -- worse -- would let each k sample from a differently-chosen pool, which is a
-     second variable moving alongside the one being swept.
-
-  2. **A VRAM budget instead of a fixed batch size.** `forward_single_chain` embeds and
-     encodes all k conformers before pooling them (node/edge activations are [N, k, D] and
-     [E, k, D] through all 8 encoder layers; the decoder runs on the pooled, k-independent
-     representation). So activation memory is linear in k -- and a little worse than linear,
-     because the edge topology is the *union* of the k per-conformer knn_32 graphs, so E
-     grows with k too before saturating. A fixed `--batch-size 2` that fits at k=2 therefore
-     OOMs by k=32. Instead `--conf-budget` caps k * batch_size (the real memory unit is the
-     conformer-graph, not the protein), and gradient accumulation makes up the difference so
-     that every k still takes an optimizer step every `--proteins-per-step` proteins. Without
-     that accumulation the effective batch size would shrink as k grows and the sweep would
-     be measuring batch size as much as ensemble size.
-
-  3. **k > the old 10-conformer ceiling.** Nothing in the architecture caps k; the ceiling
-     was `--pool-size`'s default of 10, i.e. how many frames the preprocessing bothered to
-     save. `ProteinGraphFeaturiserSingleChain.get_entries` *silently duplicates* conformers
-     when the pool is smaller than k (its `n < self.k` branch), so a k above the pool size
-     does not error -- it quietly feeds the model the same frame twice and flattens the top
-     of the curve for a reason that has nothing to do with dynamics. `check_pool_sizes`
-     below turns that silent failure into a loud one.
-
-Each k gets its own W&B run (named `<run-name>_k<k>`, all sharing one `group=` so they
-overlay in a single plot), logging exactly the keys train.py logs. After the grid finishes,
-a final `<run-name>_summary` run logs one `recovery_vs_k` table of every k's held-out test
-metrics, and the same table is written to `--results-csv` so it survives the job.
 
 Usage (see sweep_k.sub for the CHTC submission):
 
@@ -65,12 +24,8 @@ from torch.utils.data import DataLoader
 
 from tqdm import tqdm
 
-# `import train` must come first: train.py is what puts lib/, scripts/ and
-# DynamicMPNN/src on sys.path (it mirrors the flat-import convention the rest of the repo's
-# CHTC scripts use), so the `dataset_splits` / `dynamicmpnn` imports below resolve
-# only after it has run. Do not let an import sorter reorder these.
 from train import (
-    DEFAULT_COURSE_GRAIN,
+    DEFAULT_COARSE_GRAIN,
     DEVICE,
     GAP_TOKEN,
     THIS_DIR,
@@ -90,23 +45,14 @@ from dynamicmpnn.datamodules.pt_dataset import PTFileDataset
 from dynamicmpnn.datamodules.sampler import safe_collate
 from dynamicmpnn.types import DISTANCE_EPS
 
-# The sweep's default grid: dense where the recovery-vs-k curve is expected to bend (every
-# integer up to 6, where each added conformer is a large relative increase in ensemble
-# coverage) and log-spaced through the tail, where it is not. 32 is not a limit of anything
-# -- it is just the point past which conformers cost more than they are likely to buy.
 DEFAULT_K_GRID = (2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32)
 
-# k * batch_size, i.e. how many conformer-graphs may be resident in one forward/backward.
-# 20 is the load the existing single run already carries on bhaskargpu4000 (train.sub's
-# `--k 10` at `--batch-size 2`), so holding the product there keeps every point in the grid
-# inside a footprint that is known to fit rather than one that is merely believed to.
 DEFAULT_CONF_BUDGET = 20
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    # --- what to sweep ---
     parser.add_argument("--k-grid", type=str, default=",".join(str(k) for k in DEFAULT_K_GRID),
                         help="comma-separated conformer counts to train, in order "
                              f"(default: {','.join(str(k) for k in DEFAULT_K_GRID)})")
@@ -123,7 +69,6 @@ def parse_args():
                         help="override the --conf-budget-derived per-k batch size (not "
                              "recommended: a fixed batch size makes memory scale with k)")
 
-    # --- everything below mirrors train.py's flags, same defaults ---
     parser.add_argument("--ds-name", type=str, default="atlas", choices=dataset_splits.DATASETS)
     parser.add_argument("--traj-h5", type=Path, default=None)
     parser.add_argument("--index-csv", type=Path, default=None)
@@ -131,9 +76,9 @@ def parse_args():
     parser.add_argument("--test-fold", type=int, default=dataset_splits.DEFAULT_TEST_FOLD)
     parser.add_argument("--processed-dir", type=Path, default=None)
     parser.add_argument("--max-length", type=int, default=dataset_splits.MAX_LENGTH)
-    parser.add_argument("--course-grain", type=int, default=None,
+    parser.add_argument("--coarse-grain", type=int, default=None,
                         help="time subsampling for the pairwise-TM matrix (default: "
-                             f"{DEFAULT_COURSE_GRAIN}, keyed on --ds-name)")
+                             f"{DEFAULT_COARSE_GRAIN}, keyed on --ds-name)")
     parser.add_argument("--force-rebuild", action="store_true")
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -155,8 +100,6 @@ def parse_k_grid(raw: str) -> list:
     grid = sorted({int(token) for token in raw.split(",") if token.strip()})
     if not grid:
         raise ValueError("--k-grid is empty")
-    # get_entries' n == 1 branch raises and its n < 2 branch returns None: a single conformer
-    # is not an ensemble, and this model has no single-structure mode to fall back on.
     if grid[0] < 2:
         raise ValueError(f"k must be >= 2 (DynamicMPNN pools conformers); got {grid[0]}")
     return grid
@@ -236,7 +179,7 @@ def train_one_k(k, args, pdb_lists, processed_dir, group_name):
             "max_length": args.max_length,
             "k": k,
             "pool_size": args.pool_size,
-            "course_grain": args.course_grain,
+            "coarse_grain": args.coarse_grain,
             "batch_size": batch_size,
             "grad_accum": grad_accum,
             "proteins_per_step": batch_size * grad_accum,
@@ -413,11 +356,11 @@ def log_summary(rows, args, k_grid, group_name):
 
 def main():
     args = parse_args()
-    # Per-dataset default (see DEFAULT_COURSE_GRAIN): ATLAS's 1001-frame trajectories and
+    # Per-dataset default (see DEFAULT_COARSE_GRAIN): ATLAS's 1001-frame trajectories and
     # mdCATH's 130..501-frame ones cannot share one subsampling stride.
-    if args.course_grain is None:
-        args.course_grain = DEFAULT_COURSE_GRAIN[args.ds_name]
-        logger.info(f"--course-grain defaulted to {args.course_grain} for {args.ds_name}")
+    if args.coarse_grain is None:
+        args.coarse_grain = DEFAULT_COARSE_GRAIN[args.ds_name]
+        logger.info(f"--coarse-grain defaulted to {args.coarse_grain} for {args.ds_name}")
     k_grid = parse_k_grid(args.k_grid)
     max_k = k_grid[-1]
 
@@ -461,10 +404,10 @@ def main():
         traj_h5_path=traj_h5,
         processed_dir=processed_dir,
         pool_size=args.pool_size,
-        course_grain=args.course_grain,
+        coarse_grain=args.coarse_grain,
         force_rebuild=args.force_rebuild,
     )
-    check_pool_sizes(processed_dir, all_pdbs, max_k, args.course_grain)
+    check_pool_sizes(processed_dir, all_pdbs, max_k, args.coarse_grain)
 
     # Create the results file before the first point so it exists even if k=grid[0] OOMs
     # immediately. HTCondor's transfer_output_files lists it, and a missing output file
@@ -501,7 +444,8 @@ def main():
     for row in rows:
         print(f"{row['k']:>4} {row.get('test_top1_acc_mean', float('nan')):>8.4f} "
               f"{row.get('test_top5_acc_mean', float('nan')):>8.4f} "
-              f"{row.get('test_perp_mean', float('nan')):>8.4f}")
+              f"{row.get('test_perp_mean', float('nan')):>8.4f}"
+              f"{row.get('run_time_mean', float('nan')):8.4f}")
 
 
 if __name__ == "__main__":

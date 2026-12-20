@@ -1,44 +1,3 @@
-"""
-Load a single *MD trajectory frame* per protein as a structure record.
-
-`comparisons/{MapDiff,PiFold}` are static-structure inverse-folding models, so by default
-they train and evaluate on each protein's relaxed (deposited) PDB entry
-(`lib/relaxed_pdb.py`). This module is the alternative structure source: one frame drawn
-from the protein's MD trajectory instead. It exists so the question "how much of the
-comparison is driven by the *kind* of structure the model sees?" can be answered by
-re-running the same model on the same splits with nothing but the coordinates swapped.
-
-`load_frame_structures` deliberately mirrors `relaxed_pdb.load_relaxed_structures`: same
-call shape, same ``(records, failures)`` return, and records carrying the same keys
-(including the Biopython ``residues`` objects `relaxed_pdb.write_record_pdb` needs). A
-caller therefore swaps one function call and nothing else.
-
-Differences a frame record carries, all of them intrinsic to MD rather than to this code:
-
-* **Backbone only.** The trajectory store keeps `BACKBONE_ATOMS` (CA, N, C, O) and nothing
-  else, so there are no side chains and no CB. MapDiff handles this already -- its
-  `get_receptor_inference` requires only CA/N/C and masks O/CB, and `place_missing_cb` /
-  `place_missing_o` fill the rest -- but DSSP's solvent accessibility is computed on a
-  backbone-only chain and so is not comparable, residue for residue, to the SASA of a
-  deposited structure. Secondary-structure assignment itself only needs N/C/O and is fine.
-* **No cropping.** The trajectory's residue list *is* the reference `relaxed_pdb` crops a
-  deposited chain down to, so a frame already spans exactly the simulated residues (for
-  mdCATH, exactly the domain). ``reference_index`` is therefore the identity.
-* **Units.** The stores do not agree: ATLAS (`scripts/load_dynamics.py` writes `traj.xyz`
-  straight out of mdtraj) is in NANOMETRES, while the mdCATH store is already in Angstroms.
-  Deposited structures are in Angstroms, so each frame's units are read off its own CA-CA
-  spacing (`detect_coord_scale`) and converted when needed. Getting it wrong either way is
-  silent: nm pushes every distance feature into the lowest RBF bin (the bug that cost
-  DynamicMPNN ~28 points of recovery), and scaling an Angstrom store by 10 pushes them all
-  into the top bin (see comparisons/DynamicMPNN/train.py, which does the same detection).
-
-Frame choice is random but *deterministic*: the per-protein RNG is seeded from
-``(seed, protein_id)``, so a rerun, a resumed job and a second model all draw the same frame
-for a given protein and seed, and the draw does not depend on how many proteins are in the
-split or what order they are iterated in. Pass ``frame_index`` to pin one frame index for
-every protein instead (``0`` = the first frame, i.e. closest to the deposited starting
-structure).
-"""
 import os
 import sys
 import zlib
@@ -299,21 +258,23 @@ def load_frame_structures(protein_ids, traj_h5_path, seed=0, frame_index=None, v
 # comparisons/PiFold/API/traj_dataset.py) so they all see the same frames.
 # ---------------------------------------------------------------------------------------------
 
-def sheaf_frames(num_frames, ds_name):
-    """The frame indices the sheaf model trains on for a ``num_frames``-long trajectory.
-
-    Mirrors `ResidueClassifierDataset.build_dynamic_index` as scripts/train_residue_classifier.py
-    configures it (lib/dataset_splits.WINDOW_LEN / WINDOW_STEP / TRAJ_LEN): windows of WINDOW_LEN
-    frames starting at 0, WINDOW_STEP, ... within the first TRAJ_LEN frames, so the frames covered
-    are ``range(last_start + WINDOW_LEN)``. Empty when the trajectory is shorter than one window
-    -- the sheaf model skips that trajectory.
-    """
+def sheaf_windows(num_frames, ds_name):
+    """Cut 128-frame windows from trajectory."""
     cap = dataset_splits.TRAJ_LEN[ds_name.lower()]
     length = min(num_frames, cap) if cap is not None else num_frames
     if length < dataset_splits.WINDOW_LEN:
         return []
-    last_start = ((length - dataset_splits.WINDOW_LEN) // dataset_splits.WINDOW_STEP) * dataset_splits.WINDOW_STEP
-    return list(range(last_start + dataset_splits.WINDOW_LEN))
+    return [(start, start + dataset_splits.WINDOW_LEN)
+            for start in range(0, length - dataset_splits.WINDOW_LEN + 1,
+                               dataset_splits.WINDOW_STEP)]
+
+def sheaf_frames(num_frames, ds_name):
+    windows = sheaf_windows(num_frames, ds_name)
+    return list(range(windows[-1][1])) if windows else []
+
+def window_frame_keys(window_key):
+    group_name, start = window_key
+    return [(group_name, start+i) for i in range(dataset_splits.WINDOW_LEN)]
 
 
 def select_frames(num_frames, stride=1, max_frames=None):
@@ -390,28 +351,13 @@ class TrajectoryStore:
         self._handle = None
         self._pid = None
 
-    def index(self, protein_ids, ds_name, stride=1, max_frames=None, max_length=None, verbose=True):
-        """``(entries, failures)`` for ``protein_ids``, in input order.
+    def index(self, protein_ids, ds_name, stride=1, max_frames=None, max_length=None, verbose=True, windows=False):
 
-        Uses the trajectories and frames the sheaf model trains on (scripts/train_residue_classifier.py
-        -> `ResidueClassifierDataset`): *every* group under a protein holding all of
-        `dataset_splits.SHEAF_REQUIRED_DATASETS` is its own trajectory (e.g. several replicas),
-        each contributing the frames its own windows cover (`sheaf_frames`, which needs
-        ``ds_name``). A group shorter than one window is skipped, as the sheaf model skips it; a
-        protein with no usable group fails. ``stride`` thins each group's frames and
-        ``max_frames`` then caps the protein's pooled frames (evenly spaced, `select_frames`);
-        leave both at their defaults to use exactly the sheaf frames.
+        if windows and (stride != 1 or max_frames is not None):
+            raise ValueError(
+                    "windows=True needs every sheaf frame. stride must be 1 and max_frames "
+                    "None. Got stride {} and max_frames {}".format(stride, max_frames))
 
-        ``entries`` maps protein id -> ``{'seq', 'resnames', 'groups', 'frames'}``:
-
-        * ``groups`` -- ``{group path: {'num_frames', 'scale'}}`` for each usable group, ``scale``
-          being the nm -> A factor (detected once per group on frame 0);
-        * ``frames`` -- frame *keys* ``(group path, frame index)``, group by group in store
-          order, which is what `read_frames` / `frame_records` take.
-
-        ``failures`` maps protein id -> why it was dropped; ``max_length`` drops proteins longer
-        than that many residues. All groups of a protein must agree on its residues.
-        """
         protein_ids = list(dict.fromkeys(protein_ids))
         group_lookup = index_h5_groups(self.h5, required=dataset_splits.SHEAF_REQUIRED_DATASETS,
                                        all_groups=True)
@@ -432,7 +378,7 @@ class TrajectoryStore:
                     dataset_splits.SHEAF_REQUIRED_DATASETS, self.h5_path)
                 continue
             try:
-                seq, resnames, groups, frames, skipped = None, None, {}, [], {}
+                seq, resnames, groups, frames, window_keys, skipped = None, None, {}, [], [], {}
                 for group_name in group_names:
                     coords_ds = self.h5[group_name + "/coordinates"]  # R, T, num_atoms, 3
                     num_residues, num_frames = coords_ds.shape[:2]
@@ -457,6 +403,8 @@ class TrajectoryStore:
                         "scale": float(detect_coord_scale(np.asarray(coords_ds[:, 0], dtype=np.float32))),
                     }
                     frames.extend((group_name, covered[i]) for i in select_frames(len(covered), stride))
+                    if windows:
+                        window_keys.extend((group_name, start) for start, _ in sheaf_windows(num_frames, ds_name))
                 if not groups:
                     raise ValueError("no trajectory long enough for the sheaf model ({})".format(skipped))
             except Exception as exc:  # noqa: BLE001 -- any failure here just skips the protein
@@ -469,6 +417,8 @@ class TrajectoryStore:
                 "groups": groups,
                 "frames": [frames[i] for i in select_frames(len(frames), max_frames=max_frames)],
             }
+            if windows:
+                entries[protein_id]["windows"] = window_keys
 
         if verbose and failures:
             print("trajectory indexing: {}/{} protein ids unavailable".format(

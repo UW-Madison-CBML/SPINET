@@ -1,41 +1,5 @@
-"""PiFold datasets over *every* MD frame of each protein's trajectory.
-
-`relaxed_dataset.RelaxedStructures` gives PiFold one structure per protein (the deposited entry,
-or one frame with ``structure_source='frame'``). These are the all-frames counterparts: train on
-every frame -- each frame is just another structure with the protein's sequence -- and evaluate
-per protein by running PiFold on all its frames and averaging the logits across frames.
-
-* `TrajectoryFrames` -- one (protein, frame) entry per item, for **training**. Items are shaped
-  exactly like `RelaxedStructures`' (``title``/``seq``/``N``/``CA``/``C``/``O``/``score``), so
-  the stock `featurize_GTrans` collates them. Laid out protein by protein, so `.sampler()` can
-  draw a fixed number of frames per protein per epoch (lib/traj_frames.FramesPerProteinSampler).
-* `TrajectoryEnsembles` -- all of one protein's frames per item, for **evaluation**. Collate
-  with `EnsembleFeaturizer` (one protein at a time): it featurizes the frames in chunks, and the
-  model's per-chunk ``log_probs`` concatenate frame-major into what
-  `average_frame_logits` reduces to one ``(R, 20)`` prediction.
-
-Coordinates are read lazily from the trajectory store (`lib/traj_frames.TrajectoryStore`, one h5
-handle per DataLoader worker) -- holding every frame of every protein in memory is tens of GB.
-Splits come from lib/dataset_splits.py; frames are exactly the ones the sheaf model trains on
-(`lib/traj_frames.sheaf_frames`: scripts/train_residue_classifier.py's 128-frame windows every
-32 frames, first 1000 frames for ATLAS), optionally thinned by ``frame_stride``/``max_frames`` --
-the same reader MapDiff's data/graphs_from_traj.py uses, so all models see the same frames. Proteins that cannot be used are recorded in ``dropped``.
-
-`load_traj_data` builds the three loaders (main.py: `--structure_source traj`). Evaluation sketch::
-
-    _, _, test_loader = load_traj_data('MDCATH', batch_size=8, data_root='./')
-    ensembles, featurize = test_loader.ensembles, test_loader.ensemble_featurizer
-    for item in (featurize([ensembles[i]]) for i in range(len(ensembles))):
-        chunk_log_probs = []
-        for X, S, score, mask, lengths in item['chunks']:
-            X, S, score, mask = cuda((X, S, score, mask), device=device)
-            X, S, score, h_V, h_E, E_idx, batch_id, *_ = model._get_features(S, score, X=X, mask=mask)
-            chunk_log_probs.append(model(h_V, h_E, E_idx, batch_id).cpu())
-        log_probs = average_frame_logits(torch.cat(chunk_log_probs), item['num_frames'])  # (R, 20)
-        target = item['target']                                                              # (R,)
-
-PiFold emits log-probabilities, so this averages log-probs (a renormalisation away from
-averaging logits; re-apply ``log_softmax`` before an NLL).
+"""PiFold datasets over MD frames: train on single frames, evaluate one 128-frame window.
+Frames and windows match the sheaf model's (lib/traj_frames.sheaf_windows).
 """
 import os
 import sys
@@ -62,11 +26,12 @@ ALPHABET = 'ACDEFGHIKLMNPQRSTVWY'
 ATOM_INDEX = {atom: i for i, atom in enumerate(traj_frames.BACKBONE_ATOMS)}
 SPLITS = ('train', 'valid', 'test')
 
+# PiFold emits log-probabilities, so re-apply log_softmax after averaging, before an NLL.
 average_frame_logits = traj_frames.average_frame_logits
 
 
 def _entry(protein_id, seq, coords, frame_key, category):
-    """One frame as a `featurize_GTrans` entry (same keys as `RelaxedStructures`)."""
+    """One frame as a `featurize_GTrans` entry, with the same keys as `RelaxedStructures`."""
     return {
         'title': protein_id,
         'seq': seq,
@@ -76,20 +41,22 @@ def _entry(protein_id, seq, coords, frame_key, category):
         'O': coords[:, ATOM_INDEX['O']],
         'score': 100.0,
         'category': category,
-        # (trajectory group, frame index): a protein's frames are pooled across every trajectory
-        # group the sheaf model uses for it (e.g. replicas).
+        # (trajectory group, frame index): replicas are separate groups.
         'frame_key': (str(frame_key[0]), int(frame_key[1])),
     }
 
 
 class _TrajectorySplits:
-    """Index of one dataset's trajectories, shared by the per-split datasets so the h5 metadata
-    is read once."""
+    """Index of one dataset's trajectories. The per-split datasets share it, so the h5
+    metadata is read once."""
 
     def __init__(self, path='./', ds_name='atlas', index_csv=None, traj_h5=None,
                  max_length=dataset_splits.MAX_LENGTH, frame_stride=1, max_frames=None,
                  val_fold=dataset_splits.DEFAULT_VAL_FOLD, test_fold=dataset_splits.DEFAULT_TEST_FOLD,
-                 splits=SPLITS):
+                 splits=SPLITS, windows=True):
+        if windows and (frame_stride != 1 or max_frames is not None):
+            raise ValueError('windows=True scores the sheaf model\'s 128-frame windows, which need '
+                             'every frame: frame_stride must be 1 and max_frames None')
         self.ds_name = ds_name.lower()
         index_csv = index_csv or os.path.join(path, dataset_splits.default_index_csv(self.ds_name))
         traj_h5 = traj_h5 or os.path.join(path, dataset_splits.default_h5(self.ds_name))
@@ -104,7 +71,7 @@ class _TrajectorySplits:
         wanted = [p for s in splits for p in split_ids[s]]
 
         entries, failures = self.store.index(wanted, self.ds_name, stride=frame_stride, max_frames=max_frames,
-                                             max_length=max_length)
+                                             max_length=max_length, windows=windows)
         # Opened in the parent only to index; workers reopen their own handle.
         self.store.close()
         alphabet = set(ALPHABET)
@@ -133,12 +100,8 @@ class _TrajectorySplits:
 
 
 class TrajectoryFrames(data.Dataset):
-    """One MD frame per item; see the module docstring. Build with `from_splits` or
-    `load_traj_data` rather than directly.
-
-    ``max_frames`` thins each protein's frames further (evenly spaced, `select_frames`) for this
-    view only -- ``max_frames=1`` gives one frame per protein (the first), which is what the
-    per-frame valid/test loaders use for upstream's frame-level loss.
+    """One MD frame per item, for training. Coordinates are read lazily, because every frame
+    of every protein would need tens of GB of memory.
     """
 
     def __init__(self, index, mode, max_frames=None):
@@ -162,7 +125,7 @@ class TrajectoryFrames(data.Dataset):
         return cls(_TrajectorySplits(**kwargs), mode)
 
     def split_ids(self, mode=None):
-        """Protein ids in this split, in split order (main.py's manifest hook)."""
+        """Protein ids in this split, in split order. main.py logs them as a manifest."""
         return list(self.protein_ids)
 
     def __len__(self):
@@ -180,9 +143,9 @@ class TrajectoryFrames(data.Dataset):
 
 
 class TrajectoryEnsembles(TrajectoryFrames):
-    """All of one protein's frames per item: ``(protein_id, [entry, ...])``. Same proteins and
-    frames as a `TrajectoryFrames` over the same split. Reads the whole frame set in one h5
-    request."""
+    """All of one protein's frames per item: ``(protein_id, [entry, ...])``.
+    `load_traj_data` does not use this class.
+    """
 
     def __len__(self):
         return len(self.protein_ids)
@@ -196,15 +159,32 @@ class TrajectoryEnsembles(TrajectoryFrames):
                             for f, c in zip(frames, coords)]
 
 
-class EnsembleFeaturizer:
-    """Collate one `TrajectoryEnsembles` item (``batch_size=1``).
+class TrajectoryWindows(TrajectoryFrames):
+    """One 128-frame window per item: ``(protein_id, window_key, [entry, ...])``.
+    The sheaf model scores the same windows, so the two predictions are comparable.
+    """
 
-    Returns ``{'name', 'frame_keys', 'num_frames', 'entries', 'chunks', 'target'}``:
-    ``chunks`` is a list of `featurize_GTrans` outputs ``(X, S, score, mask, lengths)``, each
-    over at most ``chunk_size`` consecutive frames (``None`` = one chunk), and ``target`` the
-    ``(R,)`` native labels in PiFold's alphabet. A trajectory frame has no missing backbone
-    atoms, so featurize_GTrans keeps every residue and the concatenated per-chunk log-probs are
-    frame-major ``(num_frames * R, 20)``.
+    def __init__(self, index, mode):
+        super().__init__(index, mode)
+        self.items = [(protein_id, window_key)
+                      for protein_id in self.protein_ids
+                      for window_key in self.entries[protein_id]['windows']]
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        protein_id, window_key = self.items[index]
+        entry = self.entries[protein_id]
+        frames = traj_frames.window_frame_keys(window_key)
+        coords = self.store.read_frames(entry, frames)
+        return protein_id, window_key, [_entry(protein_id, entry['seq'], c, f, self.category)
+                                        for f, c in zip(frames, coords)]
+
+
+class EnsembleFeaturizer:
+    """Collate one `TrajectoryWindows` or `TrajectoryEnsembles` item into chunks of frames.
+    A trajectory frame keeps every residue, so the per-chunk log-probs stay frame-major.
     """
 
     def __init__(self, chunk_size=None):
@@ -213,10 +193,15 @@ class EnsembleFeaturizer:
     def __call__(self, batch):
         if len(batch) != 1:
             raise ValueError('EnsembleFeaturizer collates one protein at a time -- use batch_size=1')
-        protein_id, entries = batch[0]
+        item = batch[0]
+        if len(item) == 3:                      # TrajectoryWindows
+            protein_id, window_key, entries = item
+        else:                                   # TrajectoryEnsembles
+            (protein_id, entries), window_key = item, None
         size = self.chunk_size or len(entries)
         return {
             'name': protein_id,
+            'window': window_key,
             'frame_keys': [e['frame_key'] for e in entries],
             'num_frames': len(entries),
             'entries': entries,
@@ -226,23 +211,9 @@ class EnsembleFeaturizer:
 
 
 def load_traj_data(data_name, batch_size, data_root='./', num_workers=8, frames_per_protein=None,
-                   eval_chunk_size=None, val_max_frames=None, seed=dataset_splits.SEED, **kwargs):
-    """``(train_loader, valid_loader, test_loader)`` for all-frames training/evaluation.
-
-    All three yield `featurize_GTrans` batches of single frames, so upstream's
-    ``train_one_epoch`` / ``valid_one_epoch`` / ``test_one_epoch`` run unchanged:
-
-    * train draws ``frames_per_protein`` frames of each protein per epoch (``None`` = all);
-    * valid/test hold one frame (the first) per protein -- upstream's frame-level loss only.
-
-    The frame-*averaged* evaluation lives on the valid/test loaders as ``.ensembles`` (a
-    `TrajectoryEnsembles` over every selected frame) and ``.ensemble_featurizer`` (an
-    `EnsembleFeaturizer`); main.py's `residue_metrics` uses those when present.
-    ``val_max_frames`` thins the *validation* ensembles to that many evenly spaced frames per
-    protein (``None`` = every frame) -- it only drives early stopping, and test always averages
-    every selected frame so reported numbers stay comparable across models. Remaining
-    kwargs go to `_TrajectorySplits` (``index_csv``, ``traj_h5``, ``max_length``,
-    ``frame_stride``, ``max_frames``, ``val_fold``, ``test_fold``, ``splits``).
+                   eval_chunk_size=None, seed=dataset_splits.SEED, **kwargs):
+    """``(train_loader, valid_loader, test_loader)``. All three yield single-frame batches, so
+    upstream's epoch loops run unchanged; main.py scores the windows on ``.ensembles``.
     """
     ds_names = {'ATLAS': 'atlas', 'MDCATH': 'mdcath'}
     if data_name not in ds_names:
@@ -258,8 +229,7 @@ def load_traj_data(data_name, batch_size, data_root='./', num_workers=8, frames_
     for mode in ('valid', 'test'):
         loader = DataLoader_GTrans(TrajectoryFrames(index, mode, max_frames=1), batch_size=batch_size,
                                    shuffle=False, num_workers=num_workers, collate_fn=featurize_GTrans)
-        loader.ensembles = TrajectoryEnsembles(
-            index, mode, max_frames=val_max_frames if mode == 'valid' else None)
+        loader.ensembles = TrajectoryWindows(index, mode)
         loader.ensemble_featurizer = EnsembleFeaturizer(eval_chunk_size)
         eval_loaders.append(loader)
     return (train_loader, *eval_loaders)

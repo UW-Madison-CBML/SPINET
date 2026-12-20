@@ -1,13 +1,5 @@
-"""Overlaid onto a pristine PiFold checkout (see run_pifold.sh).
-
-Adds the dataset-selection flags our two datasets need (`--data_name ATLAS|MDCATH`, plus the
-split index / trajectory store / PDB cache locations) and the Weights & Biases wiring
-`main.py` uses to log recovery and perplexity.
-
-The defaults that have to agree with the other comparison models (held-out fold, max protein
-length, RNG seed) are read straight out of `lib/dataset_splits.py` rather than spelled out
-here, so there is exactly one place to change them. That module is copied in flat next to
-this file (see ../README.md and ../run_pifold.sh).
+"""Adds the dataset-selection flags and the Weights & Biases flags PiFold needs here.
+Defaults the other comparison models share come from `lib/dataset_splits.py`.
 """
 import argparse
 import os
@@ -33,57 +25,39 @@ def create_parser():
     parser.add_argument('--ex_name', default='debug', type=str)
     parser.add_argument('--use_gpu', default=True, type=bool)
     parser.add_argument('--gpu', default=0, type=int)
-    # Shared with MapDiff/DynamicMPNN (lib/dataset_splits.SEED) so every comparison run
-    # draws the same stream -- weight init, batch order, dropout.
+    # Shared with MapDiff and DynamicMPNN, so every comparison run draws the same stream.
     parser.add_argument('--seed', default=dataset_splits.SEED, type=int)
 
-    # dataset parameters. ATLAS and MDCATH are trained/evaluated separately, one run each --
-    # see API/relaxed_dataset.py and lib/dataset_splits.py.
+    # Dataset parameters. ATLAS and MDCATH are trained and evaluated separately, one run each.
     parser.add_argument('--data_name', default='CATH', choices=['CATH', 'TS50', 'ATLAS', 'MDCATH'])
     parser.add_argument('--data_root', default='./data/')
     parser.add_argument('--index_csv', default='', type=str,
                          help='Split index csv (default: the dataset standard name under --data_root)')
     parser.add_argument('--traj_h5', default=None, type=str,
-                         help="Trajectory store, read only for each protein's reference residue sequence "
-                              "(default: the dataset standard name under --data_root). Pass '' to featurize "
-                              "whole deposited chains uncropped.")
+                         help="Trajectory store, which holds each protein's reference sequence "
+                              "(default: the dataset standard name under --data_root; '' keeps whole chains)")
     parser.add_argument('--pdb_cache', default='', type=str,
                          help='Where downloaded RCSB entries are cached (default: <data_root>/pdb_cache)')
     parser.add_argument('--structure_source', default='relaxed', choices=['relaxed', 'frame', 'traj'],
-                         help="What each protein's coordinates come from: its deposited RCSB entry "
-                              "('relaxed', the default), one frame of its MD trajectory ('frame'), or "
-                              "every frame the sheaf model trains on ('traj': train on all of them, score "
-                              "valid/test by averaging logits across each protein's frames -- "
-                              "API/traj_dataset.py, lib/traj_frames.sheaf_frames)")
+                         help="Where coordinates come from: the deposited RCSB entry ('relaxed'), one MD "
+                              "frame ('frame'), or every MD frame ('traj', scored per 128-frame window)")
     parser.add_argument('--frames_per_protein', default=None, type=int,
-                         help='--structure_source traj only: frames of each protein drawn per training '
-                              'epoch (default: every frame, so an epoch is ~num_frames x longer)')
-    parser.add_argument('--frame_stride', default=1, type=int,
-                         help='--structure_source traj only: use every N-th of the sheaf model\'s frames (1 = match it)')
-    parser.add_argument('--max_frames', default=None, type=int,
-                         help='--structure_source traj only: after striding, at most this many evenly '
-                              'spaced frames per protein (all splits)')
-    parser.add_argument('--val_max_frames', default=None, type=int,
-                         help='--structure_source traj only: at most this many evenly spaced frames per '
-                              'protein in the VALIDATION frame-averaged pass (early stopping) -- test '
-                              'always averages every frame (default: no cap; MapDiff uses 16)')
+                         help='--structure_source traj only: frames drawn per protein per training '
+                              'epoch (default: every frame)')
     parser.add_argument('--eval_chunk_size', default=16, type=int,
-                         help='--structure_source traj only: frames per forward pass when averaging a '
-                              "protein's frame ensemble at valid/test time")
+                         help='--structure_source traj only: frames per forward pass when scoring a '
+                              'window at valid/test time')
     parser.add_argument('--frame_seed', default=dataset_splits.SEED, type=int,
                          help='--structure_source frame only: seeds the per-protein frame draw')
     parser.add_argument('--frame_index', default=None, type=int,
                          help='--structure_source frame only: use this frame index for every protein '
-                              'instead of drawing one at random (0 = first frame)')
+                              'instead of a random one')
     parser.add_argument('--val_fold', default=dataset_splits.DEFAULT_VAL_FOLD, type=int,
                          help='ATLAS only: cross_val fold used as the validation split')
     parser.add_argument('--test_fold', default=dataset_splits.DEFAULT_TEST_FOLD, type=int,
-                         help='ATLAS only: cross_val fold held out as the test split -- never '
-                              'trained on and never used for model selection')
+                         help='ATLAS only: cross_val fold held out as the test split')
     parser.add_argument('--max_length', default=dataset_splits.MAX_LENGTH, type=int,
-                         help='Proteins longer than this (in residues) are dropped from every split. '
-                              'Shared with MapDiff (lib/dataset_splits.MAX_LENGTH) -- raising it here '
-                              'alone would score PiFold on proteins MapDiff never sees.')
+                         help='Drop proteins longer than this many residues; MapDiff shares the value')
     parser.add_argument('--batch_size', default=8, type=int)
     parser.add_argument('--num_workers', default=8, type=int)
 

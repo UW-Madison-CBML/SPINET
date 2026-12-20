@@ -23,8 +23,8 @@
 #
 # STRUCTURE_SOURCE=traj trains with dataset.all_frames=true: every MD frame is a training
 # example, featurized on the fly in the DataLoader workers (dataset.loader_workers), and val/test
-# average each protein's logits across its frames. Thin with e.g.
-# `dataset.frames_per_protein=4 dataset.val_max_frames=16` on the command line.
+# average logits over each of the sheaf model's 128-frame windows. Thin training with e.g.
+# `dataset.frames_per_protein=4` on the command line.
 set -euo pipefail
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True

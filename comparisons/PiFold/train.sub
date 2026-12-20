@@ -63,7 +63,7 @@ environment             = "DS_H5_FILE=$Fnx(DS_H5) DS_CSV_FILE=$Fnx(DS_CSV)"
 # -- consider adding --frames_per_protein N so an epoch is not num_frames x longer).
 # Override at submit time:  condor_submit train.sub STRUCTURE_SOURCE=traj
 STRUCTURE_SOURCE        = traj
-arguments               = --data_name $(DS_NAME) --data_root ./ --structure_source $(STRUCTURE_SOURCE) --batch_size 8 --epoch 200 --res_dir ./results --ex_name chtc_run --wandb_key_file ./wandb_api.txt --frames_per_protein 4 --val_max_frames 16 --log_step 2
+arguments               = --data_name $(DS_NAME) --data_root ./ --structure_source $(STRUCTURE_SOURCE) --batch_size 8 --epoch 200 --res_dir ./results --ex_name chtc_run --wandb_key_file ./wandb_api.txt --frames_per_protein 4 --log_step 2
 
 # The pristine PiFold tarball, this folder's overlay, the API-key file (train.sh
 # splits the W&B key out of it into wandb_api.txt), lib/{relaxed_pdb,traj_frames,dataset_splits,
