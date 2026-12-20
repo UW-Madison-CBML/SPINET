@@ -81,6 +81,13 @@ GAP_TOKEN = len(BASE_AMINO_ACIDS)      # 20
 UNKNOWN_TOKEN = len(BASE_AMINO_ACIDS) + 1  # 21
 
 
+def window_id(pdb_id, window_key):
+    """Name one window's `.pt`, e.g. `1abc_A__r1__00064`. `traj_frames.parse_frame_filename`
+    inverts the part after the first `__`.
+    """
+    return f"{pdb_id}__{traj_frames.frame_key_filename(pdb_id, window_key, suffix='')}"
+
+
 def _batched_tm(reference: np.ndarray, mobiles: np.ndarray) -> np.ndarray:
     """Batched `compute_tm_score(reference, mobile)` over every mobile in ``mobiles`` (M, R, 3).
     Uses the same Kabsch superposition, the same reflection correction and the same d0.
