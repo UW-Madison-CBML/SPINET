@@ -1,0 +1,1 @@
+/home/cmikulski/SPINET/evaluation/bioemu_benchmark/test_pipeline/runs/testmodel/outputs/batch_9390821_0.tar.gz

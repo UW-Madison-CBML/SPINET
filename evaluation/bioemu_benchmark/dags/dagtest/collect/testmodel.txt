@@ -1,0 +1,8 @@
+run_folder:      testmodel
+kind:            reuse
+chunks expected: 1
+archives found:  1
+chunks ok:       1
+failed chunks:   none
+min yield:       0.95
+verdict:         PASS

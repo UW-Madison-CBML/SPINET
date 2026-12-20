@@ -34,7 +34,7 @@ from train import (
     build_processed_dataset,
     load_pretrained_weights,
     run_validation,
-    window_id,
+    window_id
 )
 
 import traj_frames

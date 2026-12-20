@@ -1,0 +1,26 @@
+# Rescue DAG file, created after running
+#   the bioemu.dag DAG file
+# Created 12/13/2026 04:34:13 UTC
+# Rescue DAG version: 2.1.0
+#
+# Total number of Nodes: 17
+# Nodes premarked DONE: 16
+# Nodes that failed: 1
+#   REPORT,<ENDLIST>
+
+DONE S_native_0000
+DONE S_native_0001
+DONE S_native_0002
+DONE C_native
+DONE A_native_top50_500__s000
+DONE S_testmodel_0000
+DONE S_testmodel_0001
+DONE S_testmodel_0002
+DONE S_testmodel_0003
+DONE S_testmodel_0004
+DONE S_testmodel_0005
+DONE C_testmodel
+DONE A_testmodel_top50_500__s000
+DONE C_reused
+DONE A_testmodel__s000
+DONE MERGE

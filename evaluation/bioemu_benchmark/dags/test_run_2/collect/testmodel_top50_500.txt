@@ -1,0 +1,8 @@
+run_folder:      testmodel_top50_500
+kind:            sample
+chunks expected: 6
+archives found:  6
+chunks ok:       6
+failed chunks:   none
+min yield:       0.95
+verdict:         PASS

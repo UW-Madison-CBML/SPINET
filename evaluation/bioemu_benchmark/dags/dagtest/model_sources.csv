@@ -1,0 +1,4 @@
+run_folder,model,label,selected_csv
+native_top50_50,native,Native,native_test.csv
+testmodel_top50_50,testmodel,TestModel,testmodel_test.csv
+testmodel,reused,Reused smoke run,

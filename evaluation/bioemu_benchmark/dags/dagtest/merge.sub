@@ -1,0 +1,23 @@
+# CPU job: analyze.py --stage compare over every shard.
+universe = vanilla
+initialdir = /home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/analysis
+
+executable = /home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/scripts/merge.sh
+arguments = --cutoff 0.8 --sequence-separation 4 --pair-rmsd-n 500
+transfer_input_files = /home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/scripts/cpu_env.sh,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/scripts/analysis_requirements.txt,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/scripts/analyze.py,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/model_sources.csv,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/shards/native_top50_50__s000/shard_native_top50_50__s000.tar.gz,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/shards/native_top50_50__s001/shard_native_top50_50__s001.tar.gz,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/shards/testmodel_top50_50__s000/shard_testmodel_top50_50__s000.tar.gz,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/shards/testmodel_top50_50__s001/shard_testmodel_top50_50__s001.tar.gz,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/shards/testmodel_top50_50__s002/shard_testmodel_top50_50__s002.tar.gz,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/shards/testmodel__s000/shard_testmodel__s000.tar.gz
+
+container_image = docker://python:3.11-slim
+
+request_cpus = 1
+request_memory = 8GB
+request_disk = 20GB
+
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT
+transfer_output_files = analysis.tar.gz
+
+log = job_$(Cluster).log
+output = job_$(Cluster).out
+error = job_$(Cluster).err
+
+queue
