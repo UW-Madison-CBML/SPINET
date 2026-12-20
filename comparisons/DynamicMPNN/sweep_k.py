@@ -12,6 +12,7 @@ import gc
 import json
 import os
 import random
+import time
 from pathlib import Path
 
 import hydra
@@ -25,18 +26,18 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from train import (
-    DEFAULT_COARSE_GRAIN,
     DEVICE,
     GAP_TOKEN,
     THIS_DIR,
     REPO_ROOT,
     PdbTrackingFeaturiser,
     build_processed_dataset,
-    check_pool_sizes,
-    filter_by_length,
     load_pretrained_weights,
     run_validation,
+    window_id,
 )
+
+import traj_frames
 
 import dataset_splits
 
@@ -56,9 +57,6 @@ def parse_args():
     parser.add_argument("--k-grid", type=str, default=",".join(str(k) for k in DEFAULT_K_GRID),
                         help="comma-separated conformer counts to train, in order "
                              f"(default: {','.join(str(k) for k in DEFAULT_K_GRID)})")
-    parser.add_argument("--pool-size", type=int, default=None,
-                        help="conformer pool saved per protein (default: max of --k-grid). "
-                             "Must be >= every k, or the featurizer pads by duplicating frames.")
     parser.add_argument("--conf-budget", type=int, default=DEFAULT_CONF_BUDGET,
                         help="cap on k * batch_size, the real unit of activation memory "
                              f"(default: {DEFAULT_CONF_BUDGET})")
@@ -76,9 +74,6 @@ def parse_args():
     parser.add_argument("--test-fold", type=int, default=dataset_splits.DEFAULT_TEST_FOLD)
     parser.add_argument("--processed-dir", type=Path, default=None)
     parser.add_argument("--max-length", type=int, default=dataset_splits.MAX_LENGTH)
-    parser.add_argument("--coarse-grain", type=int, default=None,
-                        help="time subsampling for the pairwise-TM matrix (default: "
-                             f"{DEFAULT_COARSE_GRAIN}, keyed on --ds-name)")
     parser.add_argument("--force-rebuild", action="store_true")
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -178,8 +173,6 @@ def train_one_k(k, args, pdb_lists, processed_dir, group_name):
             "test_fold": args.test_fold,
             "max_length": args.max_length,
             "k": k,
-            "pool_size": args.pool_size,
-            "coarse_grain": args.coarse_grain,
             "batch_size": batch_size,
             "grad_accum": grad_accum,
             "proteins_per_step": batch_size * grad_accum,
@@ -238,7 +231,9 @@ def train_one_k(k, args, pdb_lists, processed_dir, group_name):
                 f"resident), {len(datasets['train'])} train proteins, {args.epochs} epochs")
 
     step = 0
+    epoch_times = []
     for epoch in range(args.epochs):
+        epoch_start = time.monotonic()
         model.train()
         total_loss = 0.0
         optimizer.zero_grad()
@@ -277,6 +272,9 @@ def train_one_k(k, args, pdb_lists, processed_dir, group_name):
         print(f"k={k} epoch {epoch}: top-1 {metrics['val_top1_acc_mean']:.4f} "
               f"perp {metrics['val_perp_mean']:.4f}")
 
+        epoch_times.append(time.monotonic() - epoch_start)
+        run.log({"epoch_time_s": epoch_times[-1], "epoch": epoch})
+
     # One test score, with the final weights. No early stopping and no best-epoch restore, so
     # "final" and "selected" are the same model at every k -- nothing the test split touched,
     # and no per-k model selection to make the points incomparable.
@@ -284,6 +282,9 @@ def train_one_k(k, args, pdb_lists, processed_dir, group_name):
     test_metrics = run_validation(model, loaders["test"], crit, pdb_orders["test"], args.epochs - 1, run,
                                   num_params=num_params, split_name="test")
     run.summary.update({m: v for m, v in test_metrics.items() if isinstance(v, (int, float))})
+    run.summary.update({
+        "epoch_time_mean_s": float(np.mean(epoch_times)) if epoch_times else 0.0,
+        "epoch_time_std_s": float(np.std(epoch_times, ddof=1)) if len(epoch_times) > 1 else 0.0})
     run.finish()
 
     row = {"k": k, "batch_size": batch_size, "grad_accum": grad_accum, "params": num_params}
@@ -356,29 +357,15 @@ def log_summary(rows, args, k_grid, group_name):
 
 def main():
     args = parse_args()
-    # Per-dataset default (see DEFAULT_COARSE_GRAIN): ATLAS's 1001-frame trajectories and
-    # mdCATH's 130..501-frame ones cannot share one subsampling stride.
-    if args.coarse_grain is None:
-        args.coarse_grain = DEFAULT_COARSE_GRAIN[args.ds_name]
-        logger.info(f"--coarse-grain defaulted to {args.coarse_grain} for {args.ds_name}")
     k_grid = parse_k_grid(args.k_grid)
     max_k = k_grid[-1]
-
-    # The pool is shared by every point in the grid, so it has to be big enough for the
-    # largest one. Sizing it to max_k (rather than per-k) is also what makes the grid a
-    # controlled comparison: every k samples from the same set of candidate frames.
-    if args.pool_size is None:
-        args.pool_size = max_k
-    elif args.pool_size < max_k:
-        raise ValueError(f"--pool-size {args.pool_size} is smaller than the largest k "
-                         f"({max_k}); the featurizer would pad by duplicating conformers.")
+    if max_k > dataset_splits.WINDOW_LEN:
+        raise ValueError(f"largest k {max_k} exceeds the {dataset_splits.WINDOW_LEN}-frame window")
 
     traj_h5 = args.traj_h5 or Path(dataset_splits.default_h5(args.ds_name))
     index_csv = args.index_csv or Path(dataset_splits.default_index_csv(args.ds_name))
-    # Pool size is baked into the .pt files, so a sweep's pool must not be confused with the
-    # pool_size=10 one train.py writes -- keep them in separate directories.
     ds_tag = dataset_splits.dataset_tag(args.ds_name, traj_h5)
-    processed_dir = args.processed_dir or (THIS_DIR / f"processed_data_{ds_tag}_pool{args.pool_size}")
+    processed_dir = args.processed_dir or (THIS_DIR / f"processed_data_{ds_tag}")
     args.run_name = args.run_name or f"DynamicMPNN_{ds_tag}_ksweep"
     args.results_csv = args.results_csv or (THIS_DIR / f"sweep_k_{ds_tag}.csv")
     group_name = f"{args.run_name}_{os.getenv('CONDOR_CLUSTER', 'local')}"
@@ -387,27 +374,37 @@ def main():
 
     train_pdbs, val_pdbs, test_pdbs = dataset_splits.get_splits(
         args.ds_name, index_csv, val_fold=args.val_fold, test_fold=args.test_fold)
+    store = traj_frames.TrajectoryStore(traj_h5)
+    entries, failures = store.index(train_pdbs + val_pdbs + test_pdbs, args.ds_name,
+                                    max_length=args.max_length, windows=True)
+    store.close()
+    if failures:
+        logger.warning(f"{len(failures)} protein(s) have no usable trajectory: {failures}")
+
+    window_source = {window_id(p, w): (p, w) for p in entries for w in entries[p]["windows"]}
+
+    def windows_of(pdbs):
+        return [window_id(p, w) for p in pdbs if p in entries for w in entries[p]["windows"]]
+
     pdb_lists = {
-        "train": filter_by_length(train_pdbs, traj_h5, args.max_length),
-        "val": filter_by_length(val_pdbs, traj_h5, args.max_length),
-        "test": filter_by_length(test_pdbs, traj_h5, args.max_length),
+        "train": windows_of(train_pdbs),
+        "val": windows_of(val_pdbs),
+        "test": windows_of(test_pdbs),
     }
     logger.info(f"{args.ds_name}: {len(pdb_lists['train'])} train / {len(pdb_lists['val'])} "
-                f"val / {len(pdb_lists['test'])} test proteins (val fold {args.val_fold}, "
+                f"val / {len(pdb_lists['test'])} test windows (val fold {args.val_fold}, "
                 f"test fold {args.test_fold}, max_length={args.max_length})")
-    logger.info(f"Sweeping k over {k_grid} against a shared pool of {args.pool_size} "
-                f"conformers per protein")
+    logger.info(f"Sweeping k over {k_grid} against each window's "
+                f"{dataset_splits.WINDOW_LEN} conformers")
 
     all_pdbs = pdb_lists["train"] + pdb_lists["val"] + pdb_lists["test"]
     build_processed_dataset(
-        pdb_ids=all_pdbs,
+        window_ids=all_pdbs,
+        window_source=window_source,
         traj_h5_path=traj_h5,
         processed_dir=processed_dir,
-        pool_size=args.pool_size,
-        coarse_grain=args.coarse_grain,
         force_rebuild=args.force_rebuild,
     )
-    check_pool_sizes(processed_dir, all_pdbs, max_k, args.coarse_grain)
 
     # Create the results file before the first point so it exists even if k=grid[0] OOMs
     # immediately. HTCondor's transfer_output_files lists it, and a missing output file

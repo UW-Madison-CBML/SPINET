@@ -4,6 +4,8 @@ One run per dataset; `--structure_source traj` scores one 128-frame window at a 
 import logging
 import json
 import sys
+import time
+import numpy as np
 import torch
 import os.path as osp
 
@@ -129,26 +131,41 @@ class Exp:
     def train(self):
         # The recorder counts validations, not epochs; convert so `--patience` stays in epochs.
         recorder = Recorder(-(-self.args.patience // self.args.log_step), verbose=True)
-        for epoch in range(self.args.epoch):
-            train_loss, train_perplexity = self.method.train_one_epoch(self.train_loader)
-            self._log({'train_loss': train_loss, 'train_perplexity': train_perplexity, 'epoch': epoch})
+        epoch_times = []
+        try:
+            for epoch in range(self.args.epoch):
+                epoch_start = time.monotonic()
+                stop = False
+                train_loss, train_perplexity = self.method.train_one_epoch(self.train_loader)
+                self._log({'train_loss': train_loss, 'train_perplexity': train_perplexity, 'epoch': epoch})
 
-            if epoch % self.args.log_step == 0:
-                with torch.no_grad():
-                    valid_loss, valid_perplexity = self.valid()
-                    self._log({'valid_loss': valid_loss, 'valid_perplexity': valid_perplexity, 'epoch': epoch})
-                    val_metrics = self.residue_metrics(*self._metric_source(self.valid_loader),
-                                                       epoch=epoch, split_name='val')
-                    self._log(val_metrics)
+                if epoch % self.args.log_step == 0:
+                    with torch.no_grad():
+                        valid_loss, valid_perplexity = self.valid()
+                        self._log({'valid_loss': valid_loss, 'valid_perplexity': valid_perplexity, 'epoch': epoch})
+                        val_metrics = self.residue_metrics(*self._metric_source(self.valid_loader),
+                                                           epoch=epoch, split_name='val')
+                        self._log(val_metrics)
 
-                print_log('Epoch: {0}, Steps: {1} | Train Loss: {2:.4f} Train Perp: {3:.4f} Valid Loss: {4:.4f} Valid Perp: {5:.4f}\n'.format(epoch + 1, len(self.train_loader), train_loss, train_perplexity, valid_loss, valid_perplexity))
+                    print_log('Epoch: {0}, Steps: {1} | Train Loss: {2:.4f} Train Perp: {3:.4f} Valid Loss: {4:.4f} Valid Perp: {5:.4f}\n'.format(epoch + 1, len(self.train_loader), train_loss, train_perplexity, valid_loss, valid_perplexity))
 
-                # Select on mean val perplexity, like the other comparison models, not valid_loss.
-                recorder(val_metrics['val_perp_mean'], self.method.model, self.path)
-                if recorder.early_stop:
-                    print("Early stopping")
-                    logging.info("Early stopping")
+                    # Select on mean val top-1 recovery, like the other comparison models.
+                    # Recorder minimises, so negate: a higher top-1 has to look like a lower loss.
+                    recorder(-val_metrics['val_top1_acc_mean'], self.method.model, self.path)
+                    if recorder.early_stop:
+                        print("Early stopping")
+                        logging.info("Early stopping")
+                        stop = True
+
+                epoch_times.append(time.monotonic() - epoch_start)
+                self._log({'epoch_time_s': epoch_times[-1], 'epoch': epoch})
+                if stop:
                     break
+        finally:
+            if self.run is not None and epoch_times:
+                self.run.summary['epoch_time_mean_s'] = float(np.mean(epoch_times))
+                self.run.summary['epoch_time_std_s'] = (
+                    float(np.std(epoch_times, ddof=1)) if len(epoch_times) > 1 else 0.0)
 
         best_model_path = osp.join(self.path, 'checkpoint.pth')
         self.method.model.load_state_dict(torch.load(best_model_path))

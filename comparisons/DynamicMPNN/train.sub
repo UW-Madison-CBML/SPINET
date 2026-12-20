@@ -35,18 +35,6 @@ DS_CSV  = $(ResearchDrive)/mdcath_450_0_topo_split.csv
 # DS_CSV  = $(ResearchDrive)/mdcath_320_0_topo_split.csv
 
 
-# k = 20: the ATLAS k sweep (sweep_k.sub) kept improving val perplexity with k (9.73 at k=2,
-# 8.16 at k=10, 7.99 at k=20), and k=20 at 1 protein per forward pass is the largest load
-# measured to fit on the H200 (k=20 x 2 proteins ran out of memory). 1 protein per pass x 32
-# accumulated gives the paper's 32 proteins per optimizer step (--effective-batch-size).
-#
-# Pool 64 per protein, drawn from every replica's whole trajectory: well above k, so each
-# epoch's draw of k is a genuinely different subset (check_pool_sizes fails the job if a pool
-# is short). $(FRAME_SELECTION) picks the pool -- 'fps' (most structurally distinct frames by
-# TM-score, the default) or 'uniform' (random frames, no TM-score: the control for fps):
-#   condor_submit train.sub FRAME_SELECTION=uniform
-# 200 epochs is upstream's max_epochs, only a cap: early stopping on val perplexity
-# (patience 10) ends the run first.
 if ! defined FRAME_SELECTION
   FRAME_SELECTION = fps
 endif
@@ -72,7 +60,7 @@ transfer_output_remaps = "weights = weights_$(DS_TAG)_$(FRAME_SELECTION)_$(Clust
 # Requirements            = (Target.HasCHTCStaging == true) && (Machine == "bhaskargpu4000.chtc.wisc.edu" || TARGET.GPUs_DeviceName == "NVIDIA H100 80GB HBM3" || TARGET.GPUs_DeviceName == "NVIDIA A100-SXM4-80GB" || TARGET.GPUs_DeviceName == "NVIDIA H200" || TARGET.GPUs_DeviceName == "NVIDIA H200 NVL")
 Requirements            = (Target.HasCHTCStaging == true) && (TARGET.GPUs_DeviceName == "NVIDIA H200" || TARGET.GPUs_DeviceName == "NVIDIA H200 NVL")
 
-transfer_input_files = train.sh, train.py, DynamicMPNN.tar.gz, ../../lib/stats_utils.py, ../../lib/residue_classifier_dataset.py, ../../lib/dataset_splits.py, ../../../api_keys.txt, ../../scripts/load_dynamics.py, $(DS_H5), $(DS_CSV)
+transfer_input_files = train.sh, train.py, DynamicMPNN.tar.gz, ../../lib/stats_utils.py, ../../lib/residue_classifier_dataset.py, ../../lib/dataset_splits.py, ../../../api_keys.txt, ../../scripts/load_dynamics.py, ../../lib/traj_frames.py, $(DS_H5), $(DS_CSV)
 
 request_cpus = 8
 request_memory = 128GB

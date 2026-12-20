@@ -33,6 +33,7 @@ if str(DYNAMICMPNN_SRC) not in sys.path:
     sys.path.insert(0, str(DYNAMICMPNN_SRC))
 
 import dataset_splits  # noqa: E402
+import traj_frames
 from load_dynamics import BACKBONE_ATOMS
 from residue_classifier_dataset import ResidueClassifierDataset
 from stats_utils import ResidueMetrics, three_letter_codes
@@ -53,9 +54,6 @@ NCA_C_ATOM_IDX = [BACKBONE_ATOMS.index(atom) for atom in ("N", "CA", "C")]
 CA_ATOM_IDX = BACKBONE_ATOMS.index("CA")
 
 NM_TO_ANGSTROM = 10.0
-
-# Keep the coarse grain for the sweep, but not for real training.
-DEFAULT_COARSE_GRAIN = {"atlas": 25, "mdcath": 1}
 
 CA_CA_ANGSTROM = 3.80
 CA_CA_TOLERANCE = 0.30  # observed spread over 60 trajectories per store is < 0.03 A
@@ -81,30 +79,6 @@ def detect_coord_scale(coords_ds) -> float:
     )
 GAP_TOKEN = len(BASE_AMINO_ACIDS)      # 20
 UNKNOWN_TOKEN = len(BASE_AMINO_ACIDS) + 1  # 21
-
-
-def index_h5_groups(h5_file: h5py.File) -> dict:
-    """Map pdb_code to its hdf5 trajectory group paths in store order."""
-    required = ResidueClassifierDataset.REQUIRED_DATASETS
-    lookup = {}
-
-    def visit(name, obj):
-        if isinstance(obj, h5py.Group) and all(ds in obj for ds in required):
-            lookup.setdefault(name.split("/")[0], []).append(name)
-
-    h5_file.visititems(visit)
-    return lookup
-
-
-def resolve_group(pdb_id: str, group_lookup: dict):
-    for candidate in (pdb_id, pdb_id.upper(), pdb_id.lower()):
-        if candidate in group_lookup:
-            return group_lookup[candidate]
-    return None
-
-def window_id(pdb_id, window_key):
-    return f"{pdb_id}__{traj_frames.frame_key_filename(pdb_id, window_key, suffix='')}"
-
 
 
 def _batched_tm(reference: np.ndarray, mobiles: np.ndarray) -> np.ndarray:
@@ -146,23 +120,6 @@ def compute_pairwise_tm(coords: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(tm_matrix)
 
 
-def farthest_point_sample(dissimilarity: torch.Tensor, pool_size: int) -> list:
-    """Greedy max-min selection over a frame-to-frame dissimilarity matrix (1 - TM)."""
-    T = dissimilarity.shape[0]
-    pool_size = min(pool_size, T)
-
-    flat_idx = torch.argmax(dissimilarity).item()
-    i0, j0 = divmod(flat_idx, T)
-    selected = [i0, j0] if i0 != j0 else [i0]
-
-    while len(selected) < pool_size:
-        min_dist_to_selected = dissimilarity[selected].min(dim=0).values
-        min_dist_to_selected[selected] = -1.0  # never re-pick an already-selected frame
-        selected.append(int(torch.argmax(min_dist_to_selected).item()))
-
-    return selected[:pool_size]
-
-
 def residues_to_type_ids(raw_residues: np.ndarray) -> torch.Tensor:
     """Map 3-letter residue codes to DynamicMPNN's BASE_AMINO_ACIDS ids (20 gap, 21 unknown).
     The featuriser deletes every position typed 20 or 21, so force-field names are aliased first.
@@ -189,91 +146,31 @@ def frame_to_pyg_data(frame_coords: np.ndarray, residue_type: torch.Tensor) -> D
     return Data(coords=coords, residue_type=residue_type, residue_index=residue_index)
 
 
-FRAME_SELECTIONS = ("fps", "uniform")
-
-
-def _read_replicas(h5_file, group_names, pdb_id):
-    """Return ``(residues, [(group name, coords dataset, unit scale)])``.
-    Replicas that disagree with the first one on the residue sequence are left out.
+def build_ensemble(h5_file, pdb_id, group_name, start,
+                   window_len=dataset_splits.WINDOW_LEN):
+    """Build one window's `.pt`: every frame as a conformer, plus their TM matrix.
+    The featuriser draws its k conformers from these by TM dissimilarity.
     """
-    residues = h5_file[group_names[0] + "/residues"][:]
-    replicas = []
-    for group_name in group_names:
-        group_residues = h5_file[group_name + "/residues"][:]
-        if len(group_residues) != len(residues) or not np.array_equal(group_residues, residues):
-            logger.warning(f"{pdb_id}: {group_name} disagrees with {group_names[0]} on the residue "
-                           f"sequence -- left out of the conformer pool.")
-            continue
-        coords_ds = h5_file[group_name + "/coordinates"]  # num_res, T, num_atoms, 3
-        replicas.append((group_name, coords_ds, detect_coord_scale(coords_ds)))
-    return residues, replicas
+    residues = h5_file[group_name + "/residues"][:]
+    coords_ds = h5_file[group_name + "/coordinates"]  # num_res, T, num_atoms, 3
+    block = (np.asarray(coords_ds[:, start:start + window_len], dtype=np.float32)
+             * np.float32(detect_coord_scale(coords_ds)))
+    if block.shape[1] != window_len:
+        raise ValueError(f"{group_name} at {start}: {block.shape[1]} frames, want {window_len}")
 
-
-def build_ensemble(
-    h5_file: h5py.File,
-    group_names: list,
-    pdb_id: str,
-    pool_size: int,
-    coarse_grain: int,
-    selection: str = "fps",
-    seed: int = dataset_splits.SEED,
-) -> tuple:
-    """Build one pdb's `.pt` contents: `pool_size` conformers drawn from all of its replicas.
-    ``selection`` is "fps" (farthest-point sampling on 1 - TM) or "uniform" (random frames).
-    """
-    if selection not in FRAME_SELECTIONS:
-        raise ValueError(f"selection must be one of {FRAME_SELECTIONS}, got {selection!r}")
-    residues, replicas = _read_replicas(h5_file, group_names, pdb_id)
-    used_groups = [g for g, _, _ in replicas]
-
-    if selection == "fps":
-        candidates, coarse_blocks = [], []
-        for g, (_, coords_ds, to_angstrom) in enumerate(replicas):
-            candidates.extend((g, f) for f in range(0, coords_ds.shape[1], coarse_grain))
-            coarse_blocks.append(torch.from_numpy(coords_ds[:, ::coarse_grain]).permute(1, 0, 2, 3).float()
-                                 * to_angstrom)
-        coarse_coords = torch.cat(coarse_blocks)  # candidates, num_res, num_atoms, 3
-
-        tm_matrix = compute_pairwise_tm(coarse_coords)
-        off_diagonal = ~torch.eye(tm_matrix.shape[0], dtype=torch.bool)
-        # TM >= 0.9 for every pair of frames means the trajectory never left its starting fold.
-        is_flat = bool(off_diagonal.any() and tm_matrix[off_diagonal].min().item() >= 0.9)
-
-        coarse_states = farthest_point_sample(1.0 - tm_matrix, pool_size)
-        # Sort into (replica, time) order and permute the TM sub-matrix the same way, so
-        # `tm_scores[i, j]` still refers to `cluster_members[i]` and `cluster_members[j]`.
-        pool_order = sorted(int(c) for c in coarse_states)
-        pool_tm = tm_matrix[torch.tensor(pool_order)][:, torch.tensor(pool_order)]
-        # Candidate c is row c of coarse_coords, already read and scaled for the TM pass.
-        pool = [(candidates[c], coarse_coords[c].numpy()) for c in pool_order]
-    else:
-        candidates = [(g, f) for g, (_, coords_ds, _) in enumerate(replicas) for f in range(coords_ds.shape[1])]
-        rng = np.random.default_rng([seed, zlib.crc32(pdb_id.encode())])
-        picks = sorted(rng.choice(len(candidates), size=min(pool_size, len(candidates)), replace=False).tolist())
-        chosen = [candidates[c] for c in picks]  # (replica, time) order
-        pool = []
-        for g, (_, coords_ds, to_angstrom) in enumerate(replicas):
-            frames = [f for gg, f in chosen if gg == g]
-            if frames:  # h5py fancy indexing needs increasing indices, and `chosen` is sorted
-                block = np.asarray(coords_ds[:, frames], dtype=np.float32) * np.float32(to_angstrom)
-                pool.extend(((g, f), block[:, i]) for i, f in enumerate(frames))
-        pool_tm, is_flat = None, False
+    tm_matrix = compute_pairwise_tm(torch.from_numpy(block).permute(1, 0, 2, 3))
+    off_diagonal = ~torch.eye(window_len, dtype=torch.bool)
+    is_flat = bool(tm_matrix[off_diagonal].min().item() >= 0.9)
 
     residue_type = residues_to_type_ids(residues)
-    pyg_dict, pool_sources = {}, []
-    for (g, frame_idx), frame in pool:
-        pyg_dict[f"{pdb_id}_r{g}_frame{frame_idx}"] = frame_to_pyg_data(frame, residue_type)
-        pool_sources.append((used_groups[g], frame_idx))
-
-    # With `tm_scores` present the featuriser draws its k conformers by TM dissimilarity;
-    # without them it falls back to `random.sample`.
-    fields = dict(pyg_dict=pyg_dict, cluster_members=list(pyg_dict.keys()),
-                  source_groups=used_groups, pool_sources=pool_sources,
-                  selection=selection, pool_size=int(pool_size),
-                  coarse_grain=int(coarse_grain) if selection == "fps" else None)
-    if pool_tm is not None:
-        fields.update(tm_scores=pool_tm, tm_score_representatives=list(pyg_dict.keys()))
-    return Data(**fields), is_flat
+    pyg_dict = {f"{pdb_id}_frame{start + i}": frame_to_pyg_data(block[:, i], residue_type)
+                for i in range(window_len)}
+    members = list(pyg_dict)
+    return Data(pyg_dict=pyg_dict, cluster_members=members,
+                tm_scores=tm_matrix, tm_score_representatives=members,
+                source_group=group_name, window_start=int(start),
+                window_len=int(window_len),
+                pool_sources=[(group_name, start + i) for i in range(window_len)]), is_flat
 
 
 def _default_prep_workers() -> int:
@@ -288,72 +185,55 @@ def _default_prep_workers() -> int:
 _PREP = {}
 
 
-def _init_prep_worker(traj_h5_path, processed_dir, pool_size, coarse_grain, selection):
-    _PREP.update(h5=h5py.File(traj_h5_path, "r"), processed_dir=processed_dir,
-                 pool_size=pool_size, coarse_grain=coarse_grain, selection=selection)
+def _init_prep_worker(traj_h5_path, processed_dir):
+    _PREP.update(h5=h5py.File(traj_h5_path, "r"), processed_dir=processed_dir)
 
 
 def _build_one(job):
-    """Build and save one protein's pool. Returns ``(pdb_id, is_flat, error)``."""
-    pdb_id, group_names = job
+    """Build and save one window. Returns ``(window_id, is_flat, error)``."""
+    wid, pdb_id, group_name, start = job
     try:
-        ensemble, is_flat = build_ensemble(_PREP["h5"], group_names, pdb_id, _PREP["pool_size"],
-                                           _PREP["coarse_grain"], _PREP["selection"])
-        path = _PREP["processed_dir"] / f"{pdb_id}.pt"
+        ensemble, is_flat = build_ensemble(_PREP["h5"], pdb_id, group_name, start)
+        path = _PREP["processed_dir"] / f"{wid}.pt"
         torch.save(ensemble, str(path) + ".tmp")
         os.replace(str(path) + ".tmp", path)
-        return pdb_id, is_flat, None
-    except Exception as exc:  # noqa: BLE001 - the caller reports it and skips the protein
-        return pdb_id, False, str(exc)
+        return wid, is_flat, None
+    except Exception as exc:  # noqa: BLE001 - the caller reports it and skips the window
+        return wid, False, str(exc)
 
 
 def build_processed_dataset(
-    pdb_ids: list,
+    window_ids: list,
+    window_source: dict,
     traj_h5_path: Path,
     processed_dir: Path,
-    pool_size: int,
-    coarse_grain: int,
     force_rebuild: bool,
     workers: int = None,
-    selection: str = "fps",
 ) -> None:
-    """Build the conformer pool of every protein that has no current one in ``processed_dir``.
-    A cached pool built with a different selection, pool size or coarse grain is rebuilt.
-    """
+    """Build one `.pt` per window that does not already have a current one."""
     processed_dir.mkdir(parents=True, exist_ok=True)
     workers = workers or _default_prep_workers()
 
-    def needs_rebuild(pdb_id):
-        path = processed_dir / f"{pdb_id}.pt"
+    def needs_rebuild(wid):
+        path = processed_dir / f"{wid}.pt"
         if force_rebuild or not path.exists():
             return True
         try:
-            ensemble = torch.load(path, weights_only=False)
-            built_with = (getattr(ensemble, "selection", None), getattr(ensemble, "pool_size", None),
-                          getattr(ensemble, "coarse_grain", None))
-            wanted = (selection, int(pool_size), int(coarse_grain) if selection == "fps" else None)
-            return built_with != wanted
+            stored = getattr(torch.load(path, weights_only=False), "window_len", None)
+            return stored != dataset_splits.WINDOW_LEN
         except Exception:
             return True
 
-    pending = [p for p in pdb_ids if needs_rebuild(p)]
+    pending = [w for w in window_ids if needs_rebuild(w)]
     if not pending:
-        logger.info(f"All {len(pdb_ids)} ensembles already built in {processed_dir}, skipping.")
+        logger.info(f"All {len(window_ids)} windows already built in {processed_dir}, skipping.")
         return
-    logger.info(f"Building {len(pending)}/{len(pdb_ids)} ensembles into {processed_dir}")
+    logger.info(f"Building {len(pending)}/{len(window_ids)} windows into {processed_dir}")
 
-    with h5py.File(traj_h5_path, "r") as h5_file:
-        group_lookup = index_h5_groups(h5_file)
-    jobs = []
-    for pdb_id in pending:
-        group_names = resolve_group(pdb_id, group_lookup)
-        if not group_names:
-            logger.warning(f"{pdb_id}: no matching trajectory group in {traj_h5_path}, skipping.")
-            continue
-        jobs.append((pdb_id, group_names))
+    jobs = [(wid, window_source[wid][0], *window_source[wid][1]) for wid in pending]
 
-    init_args = (traj_h5_path, processed_dir, pool_size, coarse_grain, selection)
-    flat_trajectories, failed = [], {}
+    init_args = (traj_h5_path, processed_dir)
+    flat_windows, failed = [], {}
     if workers > 1:
         import multiprocessing
         pool = multiprocessing.get_context("fork").Pool(workers, initializer=_init_prep_worker,
@@ -364,70 +244,24 @@ def build_processed_dataset(
         _init_prep_worker(*init_args)
         results = map(_build_one, jobs)
     try:
-        for pdb_id, is_flat, error in tqdm(results, total=len(jobs),
-                                           desc=f"Building conformer ensembles ({workers} workers)"):
+        for wid, is_flat, error in tqdm(results, total=len(jobs),
+                                        desc=f"Building window ensembles ({workers} workers)"):
             if error is not None:
-                failed[pdb_id] = error
+                failed[wid] = error
             elif is_flat:
-                flat_trajectories.append(pdb_id)
+                flat_windows.append(wid)
     finally:
         if pool is not None:
             pool.close()
             pool.join()
         elif "h5" in _PREP:
             _PREP.pop("h5").close()
-    for pdb_id, error in failed.items():
-        logger.warning(f"{pdb_id}: building its conformer pool failed ({error}), skipping.")
+    for wid, error in failed.items():
+        logger.warning(f"{wid}: building its window failed ({error}), skipping.")
 
-    if flat_trajectories:
-        logger.warning(
-            f"{len(flat_trajectories)} trajectories are conformationally flat (all pairwise TM >= 0.9): "
-            f"{flat_trajectories} -- these are an easy win for any model, keep in mind when "
-            "comparing recovery numbers."
-        )
-
-
-def check_pool_sizes(processed_dir: Path, pdb_ids: list, max_k: int, coarse_grain=None) -> None:
-    """Fail before training if any protein's saved pool is smaller than the largest k.
-    The featuriser pads a pool smaller than k with duplicate frames, and it does so silently.
-    """
-    short = {}
-    for pdb_id in pdb_ids:
-        path = processed_dir / f"{pdb_id}.pt"
-        if not path.exists():  # build_processed_dataset already warned and skipped it
-            continue
-        n = len(torch.load(path, weights_only=False).cluster_members)
-        if n < max_k:
-            short[pdb_id] = n
-    if short:
-        worst = min(short.values())
-        raise RuntimeError(
-            f"{len(short)} protein(s) have a conformer pool smaller than the largest k "
-            f"({max_k}); the smallest is {worst}. The featurizer would pad these by "
-            f"duplicating frames, which looks like the recovery curve flattening. "
-            f"Offenders: {dict(sorted(short.items(), key=lambda kv: kv[1])[:10])}"
-            f"{' ...' if len(short) > 10 else ''}. {_pool_remedy(worst, max_k, coarse_grain)}"
-        )
-
-
-def _pool_remedy(worst: int, max_k: int, coarse_grain) -> str:
-    """Build the advice half of check_pool_sizes' error message.
-    The shortest trajectory holds about `worst * coarse_grain` frames, which sets the stride.
-    """
-    if not coarse_grain:
-        return (f"Lower --coarse-grain so more frames survive subsampling (then "
-                f"--force-rebuild), or lower k to {worst}.")
-    suggested = max(1, (worst * coarse_grain) // max_k)
-    if suggested >= coarse_grain:
-        return (f"The shortest trajectory has only ~{worst * coarse_grain} frames, so k={max_k} "
-                f"is out of reach at any stride; lower k to {worst} "
-                f"or drop these proteins.")
-    return (f"--coarse-grain is {coarse_grain}, tuned for a longer-trajectory store; the "
-            f"shortest trajectory here holds only ~{worst * coarse_grain} frames. Rerun with "
-            f"--coarse-grain {suggested} --force-rebuild to fit k={max_k}, or lower k to "
-            f"{worst}.")
-
-
+    if flat_windows:
+        # A window is 128 adjacent frames, so expect many to be flat.
+        logger.info(f"{len(flat_windows)}/{len(jobs)} windows are flat (all pairwise TM >= 0.9).")
 
 
 def load_pretrained_weights(model: torch.nn.Module, ckpt_path: Path) -> None:
@@ -584,21 +418,21 @@ class FixedDrawDataset(torch.utils.data.Dataset):
 
 
 class EarlyStopping:
-    """Early stopping on val perplexity, with the best epoch's weights kept for test.
+    """Early stopping on val top-1 recovery, with the best epoch's weights kept for test.
     MapDiff and PiFold follow the same protocol. `patience` 0 still selects the best epoch.
     """
 
     def __init__(self, patience: int = 10):
         self.patience = patience
-        self.best_perplexity, self.best_epoch, self.best_state = float("inf"), None, None
+        self.best_top1, self.best_epoch, self.best_state = -float("inf"), None, None
 
-    def update(self, model: torch.nn.Module, perplexity: float, epoch: int) -> bool:
-        """Record this epoch's val perplexity. Return True if it is a new best."""
-        if not perplexity < self.best_perplexity:  # also rejects NaN
+    def update(self, model: torch.nn.Module, top1: float, epoch: int) -> bool:
+        """Record this epoch's val top-1 recovery. Return True if it is a new best."""
+        if not top1 > self.best_top1:  # also rejects NaN
             return False
-        self.best_perplexity, self.best_epoch = perplexity, epoch
+        self.best_top1, self.best_epoch = top1, epoch
         self.best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        logger.info(f"New best val perplexity {perplexity:.4f} at epoch {epoch}")
+        logger.info(f"New best val top-1 recovery {top1:.4f} at epoch {epoch}")
         return True
 
     def should_stop(self, epoch: int) -> bool:
@@ -607,18 +441,18 @@ class EarlyStopping:
         epochs_since_best = epoch - self.best_epoch
         if epochs_since_best < self.patience:
             return False
-        logger.info(f"Early stopping at epoch {epoch}: val perplexity has not improved in "
-                    f"{epochs_since_best} epochs (best {self.best_perplexity:.4f} at epoch "
+        logger.info(f"Early stopping at epoch {epoch}: val top-1 recovery has not improved in "
+                    f"{epochs_since_best} epochs (best {self.best_top1:.4f} at epoch "
                     f"{self.best_epoch})")
         return True
 
     def restore(self, model: torch.nn.Module) -> None:
         if self.best_state is None:
-            logger.warning("No finite val perplexity was ever recorded; testing the final weights.")
+            logger.warning("No finite val top-1 recovery was ever recorded; testing the final weights.")
             return
         model.load_state_dict(self.best_state)
-        logger.info(f"Restored the best val epoch ({self.best_epoch}, perplexity "
-                    f"{self.best_perplexity:.4f})")
+        logger.info(f"Restored the best val epoch ({self.best_epoch}, top-1 "
+                    f"{self.best_top1:.4f})")
 
 
 def run_validation(model, val_loader, crit, val_pdb_order,
@@ -689,13 +523,6 @@ def parse_args():
     parser.add_argument("--max-length", type=int, default=dataset_splits.MAX_LENGTH,
                          help="Drop proteins longer than this many residues; 0 disables the cutoff.")
     parser.add_argument("--k", type=int, default=2, help="Conformers sampled per protein per draw.")
-    parser.add_argument("--pool-size", type=int, default=64,
-                        help="Conformer pool saved per protein; keep it well above --k.")
-    parser.add_argument("--frame-selection", choices=FRAME_SELECTIONS, default="fps",
-                        help="How the pool is chosen: 'fps' by TM-score, 'uniform' at random.")
-    parser.add_argument("--coarse-grain", type=int, default=None,
-                        help="Time subsampling for the pairwise-TM matrix, keyed on --ds-name "
-                             f"(default: {DEFAULT_coarse_GRAIN}).")
     parser.add_argument("--force-rebuild", action="store_true")
     parser.add_argument("--batch-size", type=int, default=2,
                         help="Proteins per forward pass; lower this for large --k.")
@@ -715,7 +542,10 @@ def parse_args():
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--save-dir", type=Path, default=THIS_DIR / "weights",
                         help="Trained weights land here as <run_name>_<wandb run id>.ckpt.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.k > dataset_splits.WINDOW_LEN:
+        parser.error(f"--k {args.k} exceeds the {dataset_splits.WINDOW_LEN}-frame window")
+    return args
 
 
 def main():
@@ -725,12 +555,6 @@ def main():
         raise ValueError(f"--effective-batch-size {args.effective_batch_size} is not a multiple "
                          f"of --batch-size {args.batch_size}")
     accum_steps = args.effective_batch_size // args.batch_size
-    if args.pool_size < args.k:
-        raise ValueError(f"--pool-size {args.pool_size} < --k {args.k}: the featurizer would "
-                         f"pad every ensemble with duplicated frames (see check_pool_sizes)")
-    if args.coarse_grain is None:
-        args.coarse_grain = DEFAULT_coarse_GRAIN[args.ds_name]
-        logger.info(f"--coarse-grain defaulted to {args.coarse_grain} for {args.ds_name}")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -738,9 +562,8 @@ def main():
     traj_h5 = args.traj_h5 or Path(dataset_splits.default_h5(args.ds_name))
     index_csv = args.index_csv or Path(dataset_splits.default_index_csv(args.ds_name))
     ds_tag = dataset_splits.dataset_tag(args.ds_name, traj_h5)
-    selection_suffix = "" if args.frame_selection == "fps" else f"_{args.frame_selection}"
-    processed_dir = args.processed_dir or (THIS_DIR / f"processed_data_{ds_tag}{selection_suffix}")
-    run_name = args.run_name or f"DynamicMPNN_{ds_tag}{selection_suffix}"
+    processed_dir = args.processed_dir or (THIS_DIR / f"processed_data_{ds_tag}")
+    run_name = args.run_name or f"DynamicMPNN_{ds_tag}"
 
     wandb.login(key=os.getenv("WANDB_KEY"))
     run = wandb.init(
@@ -754,9 +577,6 @@ def main():
             "val_fold": args.val_fold,
             "max_length": args.max_length,
             "k": args.k,
-            "pool_size": args.pool_size,
-            "frame_selection": args.frame_selection,
-            "coarse_grain": args.coarse_grain,
             "batch_size": args.batch_size,
             "effective_batch_size": args.effective_batch_size,
             "epochs": args.epochs,
@@ -782,30 +602,38 @@ def main():
 
     train_pdbs, val_pdbs, test_pdbs = dataset_splits.get_splits(
         args.ds_name, index_csv, val_fold=args.val_fold, test_fold=args.test_fold)
-    train_pdbs = traj_frames.TrajectoryStore.index(train_pdbs, traj_h5, args.max_length, windows=True)
-    val_pdbs = traj_frames.TrajectoryStore.index(val_pdbs, traj_h5, args.max_length, windows=True)
-    test_pdbs = traj_frames.TrajectoryStore.index(test_pdbs, traj_h5, args.max_length, windows=True)
-    logger.info(f"{args.ds_name}: {len(train_pdbs)} train / {len(val_pdbs)} val / "
-                f"{len(test_pdbs)} test proteins (val fold {args.val_fold}, test fold "
-                f"{args.test_fold}, max_length={args.max_length})")
+
+    store = traj_frames.TrajectoryStore(traj_h5)
+    entries, failures = store.index(train_pdbs + val_pdbs + test_pdbs, args.ds_name,
+                                    max_length=args.max_length, windows=True)
+    store.close()
+    if failures:
+        logger.warning(f"{len(failures)} protein(s) have no usable trajectory: {failures}")
+
+    window_source = {window_id(p, w): (p, w) for p in entries for w in entries[p]["windows"]}
+
+    def windows_of(pdbs):
+        return [window_id(p, w) for p in pdbs if p in entries for w in entries[p]["windows"]]
+
+    train_windows, val_windows, test_windows = map(windows_of, (train_pdbs, val_pdbs, test_pdbs))
+
+    logger.info(f"{args.ds_name}: "
+                f"{len(train_pdbs)} train / {len(val_pdbs)} val / {len(test_pdbs)} test proteins, "
+                f"{len(train_windows)} train / {len(val_windows)} val / {len(test_windows)} test windows")
 
     build_processed_dataset(
-        pdb_ids=train_pdbs + val_pdbs + test_pdbs,
+        window_ids=train_windows + val_windows + test_windows,
+        window_source=window_source,
         traj_h5_path=traj_h5,
         processed_dir=processed_dir,
-        pool_size=args.pool_size,
-        coarse_grain=args.coarse_grain,
         force_rebuild=args.force_rebuild,
-        selection=args.frame_selection,
     )
-    # A pool shorter than k is padded with duplicate frames, silently. Fail instead.
-    check_pool_sizes(processed_dir, train_pdbs + val_pdbs + test_pdbs, args.k, args.coarse_grain)
     # Drop the ids that have no .pt, because build_processed_dataset only warned about them.
-    train_pdbs, val_pdbs, test_pdbs = (
+    train_windows, val_windows, test_windows = (
         [p for p in ids if (processed_dir / f"{p}.pt").exists()]
-        for ids in (train_pdbs, val_pdbs, test_pdbs))
-    logger.info(f"{args.ds_name}: {len(train_pdbs)} train / {len(val_pdbs)} val / "
-                f"{len(test_pdbs)} test proteins with a built ensemble")
+        for ids in (train_windows, val_windows, test_windows))
+    logger.info(f"{args.ds_name}: {len(train_windows)} train / {len(val_windows)} val / "
+                f"{len(test_windows)} test proteins with a built ensemble")
 
     model_cfg = OmegaConf.load(constants.HYDRA_CONFIG_PATH / "model" / "AR1_single_chain.yaml")
     features_cfg = OmegaConf.load(constants.HYDRA_CONFIG_PATH / "features" / "ca_bb_single_chain.yaml")
@@ -827,7 +655,7 @@ def main():
 
     # Train draws fresh conformers and fresh noise per epoch. Val and test use a fixed seed.
     train_dataset = ResamplingDataset(
-        train_pdbs,
+        train_windows,
         hydra.utils.instantiate(features_cfg, split="train", device="cpu", distance_eps=DISTANCE_EPS),
         processed_dir,
     )
@@ -835,17 +663,17 @@ def main():
         raise RuntimeError("No training protein survived featurisation.")
     # `pdb_codes` lists the kept proteins in dataset order, which run_validation labels with.
     val_dataset = FixedDrawDataset(
-        val_pdbs, hydra.utils.instantiate(features_cfg, split="val", device="cpu", distance_eps=DISTANCE_EPS),
+        val_windows, hydra.utils.instantiate(features_cfg, split="val", device="cpu", distance_eps=DISTANCE_EPS),
         processed_dir, args.seed, "Loading val ensembles")
     val_pdb_order = val_dataset.pdb_codes
 
     test_dataset = FixedDrawDataset(
-        test_pdbs, hydra.utils.instantiate(features_cfg, split="test", device="cpu", distance_eps=DISTANCE_EPS),
+        test_windows, hydra.utils.instantiate(features_cfg, split="test", device="cpu", distance_eps=DISTANCE_EPS),
         processed_dir, args.seed, "Loading test ensembles")
     test_pdb_order = test_dataset.pdb_codes
 
     # MapDiff and PiFold log the same summary key, so the three held-out sets can be compared.
-    for split, wanted, kept in (("val", val_pdbs, val_pdb_order), ("test", test_pdbs, test_pdb_order)):
+    for split, wanted, kept in (("val", val_windows, val_pdb_order), ("test", test_windows, test_pdb_order)):
         logger.info(f"{args.ds_name}: featurized {len(kept)}/{len(wanted)} {split} proteins; "
                     f"dropped {sorted(set(wanted) - set(kept))}")
     run.summary["split_counts"] = {"train": len(train_dataset), "val": len(val_dataset),
@@ -889,6 +717,7 @@ def main():
     stopper = EarlyStopping(args.early_stopping_patience)
     stopped_epoch = args.epochs - 1
     step = 0
+    epoch_times = []
     deadline = start_time + args.max_hours * 3600 if args.max_hours else None
     for epoch in range(args.epochs):
         epoch_start = time.monotonic()
@@ -924,13 +753,16 @@ def main():
         print(f"Top-5 Recovery: {metrics['val_top5_acc_mean']:.4f} \\pm {metrics['val_top5_acc_std']:.4f}")
         print(f"Top-10 Recovery: {metrics['val_top10_acc_mean']:.4f} \\pm {metrics['val_top10_acc_std']:.4f}")
 
+        epoch_times.append(time.monotonic() - epoch_start)
+        run.log({"epoch_time_s": epoch_times[-1], "epoch": epoch})
+
         # Overwrite every epoch, so an evicted job still brings home its latest weights.
         save_weights(model, optimizer, save_path, epoch, step, model_cfg, features_cfg, args)
         logger.info(f"Saved epoch {epoch} weights to {save_path}")
-        if stopper.update(model, metrics["val_perp_mean"], epoch):
+        if stopper.update(model, metrics["val_top1_acc_mean"], epoch):
             # Save the best weights too, so an evicted job brings them home.
             save_weights(model, optimizer, best_path, epoch, step, model_cfg, features_cfg, args)
-            run.log({"best_val_perp_mean": stopper.best_perplexity,
+            run.log({"best_val_top1_acc_mean": stopper.best_top1,
                      "best_val_epoch": stopper.best_epoch, "epoch": epoch})
         if stopper.should_stop(epoch):
             run.log({"early_stopped_epoch": epoch, "epoch": epoch})
@@ -946,12 +778,14 @@ def main():
                 stopped_epoch = epoch
                 break
 
-    run.summary.update({"best_val_perp_mean": stopper.best_perplexity,
-                        "best_val_epoch": stopper.best_epoch, "stopped_epoch": stopped_epoch})
+    run.summary.update({"best_val_top1_acc_mean": stopper.best_top1,
+                        "best_val_epoch": stopper.best_epoch, "stopped_epoch": stopped_epoch,
+                        "epoch_time_mean_s": float(np.mean(epoch_times)) if epoch_times else 0.0,
+                        "epoch_time_std_s": float(np.std(epoch_times, ddof=1)) if len(epoch_times) > 1 else 0.0})
 
     # Score the test split exactly once, with the best val epoch's weights.
     stopper.restore(model)
-    logger.info(f"Scoring the held-out test split ({len(test_pdb_order)} proteins)")
+    logger.info(f"Scoring the held-out test split ({len(test_pdb_order)} trajectory windows)")
     test_metrics = run_validation(model, test_loader, crit, test_pdb_order, stopper.best_epoch, run,
                                    num_params=pytorch_total_params, split_name="test")
     print(f"Test Perplexity: {test_metrics['test_perp_mean']:.4f} \\pm {test_metrics['test_perp_std']:.4f}")
