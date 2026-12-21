@@ -75,7 +75,7 @@ def parse_args():
     parser.add_argument("--processed-dir", type=Path, default=None)
     parser.add_argument("--max-length", type=int, default=dataset_splits.MAX_LENGTH)
     parser.add_argument("--force-rebuild", action="store_true")
-    parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=dataset_splits.SEED)
@@ -144,6 +144,15 @@ def build_datasets(pdb_lists: dict, features_cfg, processed_dir: Path) -> tuple:
             split=split,
             in_memory=True,
         )
+        # The featurizer stores num_nodes as a 0-dim tensor. PyG's collate does not copy
+        # num_nodes into the batch: it keeps the samples' own tensors in Batch._num_nodes. A
+        # DataLoader worker therefore sends the in-memory dataset's tensor itself, and
+        # sending it moves that tensor into shared memory in place. Under the
+        # file_descriptor sharing strategy that leaves one fd open in the worker for every
+        # sample it has served, until the epoch's ~8k samples per worker reach the fd limit
+        # (Errno 24, job 10210953, at 77% of k=2 epoch 0). A plain int is pickled by value.
+        for data in datasets[split].data:
+            data.num_nodes = int(data.num_nodes)
         pdb_orders[split] = tracker.kept_pdb_codes
     return datasets, pdb_orders
 
@@ -368,6 +377,10 @@ def main():
     processed_dir = args.processed_dir or (THIS_DIR / f"processed_data_{ds_tag}")
     args.run_name = args.run_name or f"DynamicMPNN_{ds_tag}_ksweep"
     args.results_csv = args.results_csv or (THIS_DIR / f"sweep_k_{ds_tag}.csv")
+    # Create the results file up front so it exists however the job dies (bad split csv, data
+    # build, OOM at the first k). HTCondor's transfer_output_files lists it, and a missing
+    # output file holds the job without transferring anything -- including the .err log.
+    Path(args.results_csv).touch()
     group_name = f"{args.run_name}_{os.getenv('CONDOR_CLUSTER', 'local')}"
 
     wandb.login(key=os.getenv("WANDB_KEY"))
@@ -405,12 +418,6 @@ def main():
         processed_dir=processed_dir,
         force_rebuild=args.force_rebuild,
     )
-
-    # Create the results file before the first point so it exists even if k=grid[0] OOMs
-    # immediately. HTCondor's transfer_output_files lists it, and a missing output file
-    # holds the job without transferring anything -- including the .err log that says which
-    # k ran out of memory, which is the one thing worth having after that failure.
-    Path(args.results_csv).touch()
 
     rows = []
     for k in k_grid:

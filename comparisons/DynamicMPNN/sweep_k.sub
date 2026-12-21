@@ -11,13 +11,13 @@ DS_H5 = $(ResearchDrive)/mdcath_spinet_320_0_v2.h5
 DS_CSV = $(ResearchDrive)/mdcath_320_0_topo_split.csv
 
 if ! defined DS_NAME
-  DS_NAME = atlas
+  DS_NAME = mdcath
 endif
 if ! defined DS_H5
-  DS_H5   = $(ResearchDrive)/atlas_data.h5
+  DS_H5   = $(ResearchDrive)/mdcath_spinet_320_0_v2.h5
 endif
 if ! defined DS_CSV
-  DS_CSV  = $(ResearchDrive)/atlas_cross_val_index.csv
+  DS_CSV  = $(ResearchDrive)/mdcath_320_0_topo_split.csv
 endif
 
 #DS_NAME = mdcath
@@ -34,16 +34,12 @@ if ! defined RESULTS_CSV
   RESULTS_CSV = sweep_k_$(DS_NAME).csv
 endif
 
-if ! defined POOL_SIZE
-  POOL_SIZE = 32
-endif
-
 if ! defined CONF_BUDGET
   CONF_BUDGET = 20
 endif
 
 shell = ./sweep_k.sh --from-scratch --ds-name $(DS_NAME) --k-grid $(K_GRID) \
-        --pool-size $(POOL_SIZE) --conf-budget $(CONF_BUDGET) --results-csv $(RESULTS_CSV)
+        --conf-budget $(CONF_BUDGET) --results-csv $(RESULTS_CSV)
 
 log = logs/sweep_k_$(DS_NAME)_$(Cluster)_$(Process).log
 error = logs/sweep_k_$(DS_NAME)_$(Cluster)_$(Process).err
@@ -56,7 +52,7 @@ when_to_transfer_output = ON_EXIT_OR_EVICT
 transfer_output_files = $(RESULTS_CSV), logs
 Requirements = (Target.HasCHTCStaging == true) && (Machine == "bhaskargpu4000.chtc.wisc.edu")
 
-transfer_input_files = sweep_k.sh, sweep_k.py, train.py, DynamicMPNN.tar.gz, ../../lib/stats_utils.py, ../../lib/residue_classifier_dataset.py, ../../lib/dataset_splits.py, ../../../api_keys.txt, ../../scripts/load_dynamics.py, $(DS_H5), $(DS_CSV)
+transfer_input_files = sweep_k.sh, sweep_k.py, train.py, DynamicMPNN.tar.gz, ../../lib/stats_utils.py, ../../lib/residue_classifier_dataset.py, ../../lib/dataset_splits.py, ../../../api_keys.txt, ../../scripts/load_dynamics.py, ../../lib/traj_frames.py, ../../lib/relaxed_pdb.py, $(DS_H5), $(DS_CSV)
 
 request_cpus = 8
 request_memory = 384GB
