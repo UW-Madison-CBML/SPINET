@@ -1,0 +1,25 @@
+# CPU job: analyze.py --stage ensembles for one shard. $(shard) comes from VARS.
+universe = vanilla
+initialdir = /home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/test_run_2/shards/$(shard)
+
+executable = /home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/test_run_2/scripts/analyze_shard.sh
+arguments = --cutoff 0.8 --sequence-separation 4 --pair-rmsd-n 500
+transfer_input_files = /home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/test_run_2/scripts/cpu_env.sh,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/test_run_2/scripts/analysis_requirements.txt,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/test_run_2/scripts/analyze.py,/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/test_run_2/model_sources.csv,in
+
+container_image = docker://python:3.11-slim
+
+request_cpus = 1
+request_memory = 8GB
+request_disk = 20GB
+
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT
+transfer_output_files = shard_out.tar.gz
+# Named after the shard so the merge job can take every shard's result at once.
+transfer_output_remaps = "shard_out.tar.gz=shard_$(shard).tar.gz"
+
+log = job_$(Cluster).log
+output = job_$(Cluster).out
+error = job_$(Cluster).err
+
+queue

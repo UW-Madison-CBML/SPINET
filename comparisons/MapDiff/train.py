@@ -1,18 +1,5 @@
-"""Train MapDiff on ATLAS end-to-end: mask-prior IPA pretraining followed by
-denoising diffusion training, in a single process and a single Weights &
-Biases run (see trainer.py's `MapDiffTrainer`).
-
-Replaces the old two-script pipeline (`mask_ipa_pretrain.py` + `main.py`,
-each with its own comet_ml/wandb run) -- pass `prior_model.path=<ckpt>` to
-skip stage 1 and load an already-trained mask-prior IPA checkpoint instead.
-
-`dataset.all_frames=true` trains on every MD frame instead (dataloader/traj_dataset.py) and
-validates/tests on each protein's frame ensemble with the logits averaged across frames. Frames
-are featurized on the fly from the trajectory store (`dataset.online_featurize`, the default)
-or read from data/graphs_from_traj.py's saved graphs (`dataset.online_featurize=false`).
-
-Usage:
-    python train.py --config-name=train dataset=atlas wandb.use=True
+"""Train MapDiff in one run: mask-prior IPA pretraining, then denoising diffusion training.
+Run as: python train.py --config-name=train dataset=atlas wandb.use=True
 """
 import os
 import sys
@@ -54,17 +41,13 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 allow_pyg_data_pickles()
 patch_inspector_distribute()
 
-# cfg.dataset.name -> lib/dataset_splits.py dataset name. CATH is upstream's own benchmark
-# and carries its own three directories, so it is not in the table.
+# CATH is upstream's own benchmark and brings its own directories, so it is not here.
 SPLIT_DATASETS = {'ATLAS': 'atlas', 'MDCATH': 'mdcath'}
 
 
 def resolve_devices(cfg):
     """The training device named by ``cfg.compute``.
-
-    A requested index that does not exist on this machine falls back to cuda:0 with a
-    warning rather than crashing, so single-GPU dev runs still work.
-    """
+    A GPU index this machine does not have falls back to cuda:0."""
     if not torch.cuda.is_available():
         print('No CUDA device available -- running everything on CPU')
         return torch.device('cpu'), torch.device('cpu')
@@ -89,19 +72,7 @@ def count_parameters(model):
 
 def split_file_ids(ds_name, index_csv, val_fold, test_fold, directories):
     """``{split: [<protein_id>.pt, ...]}`` for each processed graph directory.
-
-    Deliberately *not* ``os.listdir(dir)``: that trusts whatever happens to be on disk (a
-    stale file from an earlier fold, a half-finished featurization run) and returns it in
-    filesystem order. Driving the lists from the split index instead means this run trains,
-    validates and tests on exactly the folds lib/dataset_splits.py assigns -- the same three
-    splits scripts/train_residue_classifier.py and comparisons/{PiFold,DynamicMPNN} cut --
-    whatever the directories contain, and the returned order is the index csv's, not the
-    filesystem's.
-
-    Proteins the featurizer could not produce a graph for (no deposited entry, DSSP failure)
-    are reported rather than silently skipped: they are the main way two models' held-out sets
-    drift apart.
-    """
+    The split index drives the lists, not os.listdir, so every model scores the same folds."""
     train_ids, val_ids, test_ids = dataset_splits.get_splits(
         ds_name, index_csv, val_fold=val_fold, test_fold=test_fold)
     wanted = {'train': train_ids, 'val': val_ids, 'test': test_ids}
@@ -131,8 +102,7 @@ def main(cfg: DictConfig):
 
     device = resolve_devices(cfg)
     print(f"Training on {device}.")
-    # The one seed every comparison run uses (lib/dataset_splits.SEED), rather than each
-    # model's own upstream default.
+    # Every comparison run shares this seed, not each model's upstream default.
     set_seed(dataset_splits.SEED)
 
     if cfg.wandb.use:
@@ -150,14 +120,11 @@ def main(cfg: DictConfig):
     else:
         wandb_run = None
 
-    # ATLAS and MDCATH are trained and evaluated separately (one run each, dataset=atlas or
-    # dataset=mdcath), matching scripts/train_residue_classifier.py's --ds-name.
+    # ATLAS and MDCATH get one run each, like scripts/train_residue_classifier.py's --ds-name.
     if cfg.dataset.name not in ('CATH', 'ATLAS', 'MDCATH'):
         raise ValueError(f"unknown dataset {cfg.dataset.name}")
 
-    # `dataset.all_frames`: graphs from data/graphs_from_traj.py, one per MD frame. Train on
-    # every frame (`frames_per_protein` drawn per protein per epoch), and validate/test on each
-    # protein's frame ensemble with the logits averaged across frames (trainer._eval_batches).
+    # all_frames: train on MD frames, and score one 128-frame window at a time.
     all_frames = bool(cfg.dataset.get('all_frames', False))
     if all_frames and cfg.dataset.name == 'CATH':
         raise ValueError('dataset.all_frames needs an MD dataset (atlas or mdcath), not CATH')
@@ -170,9 +137,6 @@ def main(cfg: DictConfig):
             ds_name, cfg.dataset.get('index_csv') or None,
             val_fold=cfg.dataset.get('val_fold', dataset_splits.DEFAULT_VAL_FOLD),
             test_fold=cfg.dataset.get('test_fold', dataset_splits.DEFAULT_TEST_FOLD))
-        eval_max_frames = cfg.dataset.get('eval_max_frames')
-        # Validation runs every epoch, so it gets its own (smaller) cap; null = eval_max_frames.
-        val_max_frames = cfg.dataset.get('val_max_frames') or eval_max_frames
         chunk_size = cfg.dataset.get('eval_chunk_size')
         if online:
             # Each frame is featurized in the DataLoader workers when drawn, then discarded.
@@ -180,19 +144,19 @@ def main(cfg: DictConfig):
             max_length = cfg.dataset.max_length
             train_dataset = OnlineTrajFrames(traj_h5, train_ids, ds_name, max_length=max_length)
             val_dataset = OnlineTrajEnsembles(
-                OnlineTrajFrames(traj_h5, val_ids, ds_name, max_length=max_length, max_frames=val_max_frames,
-                                 fallback=False), chunk_size, loader_workers)
+                OnlineTrajFrames(traj_h5, val_ids, ds_name, max_length=max_length,
+                                 fallback=False, windows=True), chunk_size, loader_workers)
             test_dataset = OnlineTrajEnsembles(
-                OnlineTrajFrames(traj_h5, test_ids, ds_name, max_length=max_length, max_frames=eval_max_frames,
-                                 fallback=False), chunk_size, loader_workers)
+                OnlineTrajFrames(traj_h5, test_ids, ds_name, max_length=max_length,
+                                 fallback=False, windows=True), chunk_size, loader_workers)
             if not os.path.exists(cfg.dataset.marginal_train_dir):
                 compute_marginal(train_dataset, cfg.dataset.marginal_train_dir, loader_workers)
         else:
             train_dataset = TrajFrames(cfg.dataset.train_dir, train_ids, max_length=cfg.dataset.max_length)
             val_dataset = TrajEnsembles(cfg.dataset.val_dir, val_ids, max_length=cfg.dataset.max_length,
-                                        max_frames=val_max_frames)
+                                        windows=True)
             test_dataset = TrajEnsembles(cfg.dataset.test_dir, test_ids, max_length=cfg.dataset.max_length,
-                                         max_frames=eval_max_frames)
+                                         windows=True)
         for name, ds in (('train', train_dataset), ('val', val_dataset), ('test', test_dataset)):
             if len(ds) == 0:
                 raise FileNotFoundError(
@@ -223,35 +187,31 @@ def main(cfg: DictConfig):
           f'val data, {len(test_dataset)} test data')
 
     if wandb_run:
-        # The exact proteins this run trained and scored on, *after* the max_length filter --
-        # logged so PiFold's and DynamicMPNN's manifests can be diffed against it rather than
-        # assumed identical (all three cut the same split, but each drops what it cannot
-        # featurize).
+        # The split manifest after the max_length filter, to diff against PiFold and DynamicMPNN.
         wandb_run.summary['split_counts'] = {'train': len(train_dataset), 'val': len(val_dataset),
                                               'test': len(test_dataset)}
         wandb_run.summary['test_split_ids'] = [ID[:-3] for ID in test_dataset.list_IDs]
 
-    # ---- stage 1: mask-prior IPA pretraining dataloader ----
+    # Stage 1: mask-prior IPA pretraining.
     mask_collator = CollatorIPAPretrain(candi_rate=cfg.mask_train.candi_rate, mask_rate=cfg.mask_train.mask_rate,
                                         replace_rate=cfg.mask_train.replace_rate, keep_rate=cfg.mask_train.keep_rate)
-    # With all_frames the sampler does the shuffling (and the per-epoch frame draw); a
-    # DataLoader cannot take both shuffle=True and a sampler.
+    # A DataLoader rejects shuffle=True together with a sampler, and the sampler shuffles.
     shuffle_train = train_sampler is None
-    # Featurizing on the fly (DSSP per frame) needs more workers to keep the GPU fed.
+    # DSSP per frame is slow, so on-the-fly featurizing needs more workers.
     mask_workers = loader_workers if online else 6
     mask_train_loader = DataLoader(train_dataset, batch_size=cfg.mask_train.batch_size, shuffle=shuffle_train,
                                    sampler=train_sampler, num_workers=mask_workers, collate_fn=mask_collator)
 
-    # ---- stage 2: denoising diffusion dataloaders ----
+    # Stage 2: denoising diffusion.
     diff_collator = CollatorDiff()
     train_loader = DataLoader(train_dataset, batch_size=cfg.train.batch_size, shuffle=shuffle_train,
                               sampler=train_sampler, num_workers=loader_workers if online else 16,
                               collate_fn=diff_collator)
     if online:
-        # Already iterables of per-protein ensembles, with their own featurizing workers.
+        # These are already iterables, with their own featurizing workers.
         val_loader, test_loader = val_dataset, test_dataset
     elif all_frames:
-        # One protein (all its frames, in chunks of eval_chunk_size) per step.
+        # One 128-frame window per step, split into chunks of eval_chunk_size.
         ensemble_collator = EnsembleCollator(chunk_size=cfg.dataset.get('eval_chunk_size'))
         val_loader = DataLoader(val_dataset, batch_size=1, shuffle=False, num_workers=4,
                                 collate_fn=ensemble_collator)
@@ -291,8 +251,7 @@ def main(cfg: DictConfig):
     print(f"Prior model parameters: {count_parameters(prior_model)}")
     print(f"Diffusion model parameters: {count_parameters(diffusion_model)}")
     if wandb_run:
-        # `params` is the key scripts/train_residue_classifier.py logs its parameter count
-        # under; the two MapDiff-specific breakdowns sit alongside it.
+        # scripts/train_residue_classifier.py logs its parameter count under `params` too.
         wandb_run.log({"params": count_parameters(diffusion_model),
                         "prior_params": count_parameters(prior_model),
                         "diffusion_params": count_parameters(diffusion_model)})

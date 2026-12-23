@@ -8,6 +8,20 @@
 set -e
 mkdir -p logs/
 
+# Create the results csv before anything can fail. HTCondor's transfer_output_files lists it,
+# and a missing output file holds the job without transferring anything -- including logs/,
+# whose .err says why it failed.
+results_csv=""
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    --results-csv=*) results_csv="${arg#--results-csv=}" ;;
+  esac
+  [ "$prev" = "--results-csv" ] && results_csv="$arg"
+  prev="$arg"
+done
+[ -n "$results_csv" ] && touch "$results_csv"
+
 python -m ruff check . --select F821,E9 || exit 1
 
 tar -xzf DynamicMPNN.tar.gz

@@ -1,0 +1,4 @@
+# NOOP node placeholder: DAGMan never submits this, it only runs the POST script.
+universe = local
+executable = /bin/true
+queue

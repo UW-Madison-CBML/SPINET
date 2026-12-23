@@ -5,11 +5,11 @@ scheduler: True
 
 train_epochs: 100
 batch_size: 8
-save_and_sample_every: 2
+save_and_sample_every: 10
 
-# Early stopping on val perplexity (per-protein mean, `val_perp_mean`), the protocol every
-# comparison model shares; test scores the best val epoch. Patience is in epochs and is
-# checked at each validation (every `save_and_sample_every` epochs); null disables it. A drop
-# must exceed `early_stopping_min_delta` to reset the counter and update the best checkpoint.
-early_stopping_patience: 10
+# Early stopping on val top-1 recovery (per-protein mean, `val_top1_acc_mean`); test scores
+# the best val epoch. Patience is in epochs and is checked at each validation (every
+# `save_and_sample_every` epochs); null disables it. A rise must exceed
+# `early_stopping_min_delta` to reset the counter and update the best checkpoint.
+early_stopping_patience: 20
 early_stopping_min_delta: 0.0

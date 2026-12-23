@@ -36,7 +36,7 @@ these weights (the checkpoint's own `cfg`: Adam, label smoothing 0.05, GAP ignor
   out what the pretrained weights know. The deviation is ours, not the paper's. Upstream
   reached 32 with 2 proteins per GPU across DDP ranks; here it is 2 per forward pass,
   gradients accumulated over 16 (`--effective-batch-size`).
-* **Early stopping on val perplexity** (train.py's `EarlyStopping`, patience 10, max 200
+* **Early stopping on val top-1 recovery** (train.py's `EarlyStopping`, patience 10, max 200
   epochs), the protocol every comparison model shares. The best val epoch -- the zero-shot
   epoch -1 included -- is restored before test.
 
@@ -323,7 +323,7 @@ def main():
                 "features": OmegaConf.to_container(features_cfg, resolve=True)}
 
     # Model selection is the protocol every comparison model shares (train.py's
-    # EarlyStopping): best per-protein val perplexity, patience 10, best weights restored for
+    # EarlyStopping): best per-protein val top-1 recovery, patience 10, best weights restored for
     # test. It stands in for the paper's "until validation sequence recovery plateaued or began
     # to decline", which upstream judged by eye -- the released runs carry no EarlyStopping
     # callback, only a per-epoch ModelCheckpoint on `val/sequence_recovery`.
@@ -331,11 +331,11 @@ def main():
 
     def record(metrics, epoch):
         # `.model` unwraps DecoderNodeBatching, so the kept keys match upstream's `GNN_model.*`.
-        if stopper.update(model.model, metrics["val_perp_mean"], epoch):
+        if stopper.update(model.model, metrics["val_top1_acc_mean"], epoch):
             # On disk as well, so an evicted job still brings home its best weights.
             save_weights(model.model, optimizer, best_path, epoch, step, model_cfg, features_cfg,
                          args, extra_hparams={"cfg": ckpt_cfg})
-            run.log({"best_val_perp_mean": stopper.best_perplexity,
+            run.log({"best_val_top1_acc_mean": stopper.best_top1,
                      "best_val_epoch": stopper.best_epoch, "epoch": epoch})
 
     step = 0
@@ -389,7 +389,7 @@ def main():
             stopped_epoch = epoch
             break
 
-    run.summary.update({"best_val_perp_mean": stopper.best_perplexity,
+    run.summary.update({"best_val_top1_acc_mean": stopper.best_top1,
                         "best_val_epoch": stopper.best_epoch, "stopped_epoch": stopped_epoch})
 
     # Test is scored exactly once, with the weights val selected -- the test split never

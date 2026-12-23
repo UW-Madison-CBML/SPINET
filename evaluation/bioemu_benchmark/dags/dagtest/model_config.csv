@@ -1,0 +1,4 @@
+model,label,selected_csv,reuse_run
+native,Native,native_test.csv,
+testmodel,TestModel,testmodel_test.csv,
+reused,Reused smoke run,,../test_pipeline/runs/testmodel

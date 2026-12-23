@@ -1,26 +1,11 @@
-"""Overlaid onto a pristine PiFold checkout (see run_pifold.sh).
-
-Same train/valid/test loop as upstream, plus the two things this comparison needs:
-
-* **Weights & Biases logging** of per-epoch train/valid loss and perplexity, and of the
-  test split's perplexity / median recovery -- one run per dataset, so PiFold's numbers
-  land next to the sheaf model's in the same project.
-
-ATLAS and mdCATH are trained and evaluated separately -- one run each (`--data_name ATLAS`
-or `MDCATH`) -- matching scripts/train_residue_classifier.py's `--ds-name`. The 'test' split
-(ATLAS `cross_val` fold `--test_fold`, mdCATH's `test` rows) is held out from training and
-from early stopping; `valid` is what the recorder selects on: its per-protein mean
-perplexity (`val_perp_mean`) with patience 10 (`--patience`), the protocol every comparison
-model shares. Test is scored once, after training, with the best val epoch's weights.
-
-With `--structure_source traj` (API/traj_dataset.py) PiFold trains on every MD frame and the
-per-protein val/test metrics -- including the `val_perp_mean` early stopping selects on -- are
-computed from log-probs averaged across each protein's frames. Upstream's own valid/test loss
-loops still run, on one frame per protein.
+"""Upstream PiFold's train/valid/test loop, plus Weights & Biases logging.
+One run per dataset; `--structure_source traj` scores one 128-frame window at a time.
 """
 import logging
 import json
 import sys
+import time
+import numpy as np
 import torch
 import os.path as osp
 
@@ -110,15 +95,12 @@ class Exp:
         self._get_data()
         self._build_method()
 
-        # `params` is the key scripts/train_residue_classifier.py logs its trainable-parameter
-        # count under; log the same one here so the model sizes are comparable in W&B.
+        # `params` is the key the sheaf model logs its parameter count under; match it in W&B.
         self._log({'params': sum(p.numel() for p in self.method.model.parameters() if p.requires_grad)})
 
 
     def _build_method(self):
         # Upstream hardcodes 1000, which sizes OneCycleLR's total_steps; stepping past that raises.
-        # An all-frames epoch (--structure_source traj) can be far longer, so never go below the
-        # real epoch length. Relaxed/frame epochs are < 1000 steps, so they are unchanged.
         steps_per_epoch = max(1000, len(self.train_loader))
         if self.args.method == 'ProDesign':
             self.method = ProDesign(self.args, self.device, steps_per_epoch)
@@ -128,18 +110,13 @@ class Exp:
         self._log_split_manifest()
 
     def _log_split_manifest(self):
-        """Record the exact protein ids in each split.
-
-        The split itself comes from `lib/dataset_splits.py`, so it is identical to
-        MapDiff's and DynamicMPNN's by construction -- but each model additionally drops
-        whatever it cannot featurize, and those drops are what make two held-out sets
-        silently diverge. Logging the surviving ids per run makes that diff checkable
-        instead of assumed.
+        """Record the protein ids in each split.
+        Each model drops what it cannot featurize, so held-out sets can diverge silently.
         """
         datasets = {'train': self.train_loader.dataset, 'valid': self.valid_loader.dataset,
                     'test': self.test_loader.dataset}
         if not all(hasattr(ds, 'split_ids') for ds in datasets.values()):
-            return  # CATH/TS: upstream's own splits, nothing to reconcile
+            return  # CATH/TS use upstream's own splits
 
         manifest = {name: ds.split_ids(name) for name, ds in datasets.items()}
         for name, ids in manifest.items():
@@ -152,33 +129,43 @@ class Exp:
             self.run.summary['dropped_proteins'] = getattr(datasets['test'], 'dropped', {})
 
     def train(self):
-        # The recorder counts validations, which only run every `--log_step` epochs; convert so
-        # `--patience` stays in epochs, as in the other comparison models (MapDiff's trainer).
+        # The recorder counts validations, not epochs; convert so `--patience` stays in epochs.
         recorder = Recorder(-(-self.args.patience // self.args.log_step), verbose=True)
-        for epoch in range(self.args.epoch):
-            train_loss, train_perplexity = self.method.train_one_epoch(self.train_loader)
-            self._log({'train_loss': train_loss, 'train_perplexity': train_perplexity, 'epoch': epoch})
+        epoch_times = []
+        try:
+            for epoch in range(self.args.epoch):
+                epoch_start = time.monotonic()
+                stop = False
+                train_loss, train_perplexity = self.method.train_one_epoch(self.train_loader)
+                self._log({'train_loss': train_loss, 'train_perplexity': train_perplexity, 'epoch': epoch})
 
-            if epoch % self.args.log_step == 0:
-                with torch.no_grad():
-                    valid_loss, valid_perplexity = self.valid()
-                    self._log({'valid_loss': valid_loss, 'valid_perplexity': valid_perplexity, 'epoch': epoch})
-                    val_metrics = self.residue_metrics(*self._metric_source(self.valid_loader),
-                                                       epoch=epoch, split_name='val')
-                    self._log(val_metrics)
+                if epoch % self.args.log_step == 0:
+                    with torch.no_grad():
+                        valid_loss, valid_perplexity = self.valid()
+                        self._log({'valid_loss': valid_loss, 'valid_perplexity': valid_perplexity, 'epoch': epoch})
+                        val_metrics = self.residue_metrics(*self._metric_source(self.valid_loader),
+                                                           epoch=epoch, split_name='val')
+                        self._log(val_metrics)
 
-                print_log('Epoch: {0}, Steps: {1} | Train Loss: {2:.4f} Train Perp: {3:.4f} Valid Loss: {4:.4f} Valid Perp: {5:.4f}\n'.format(epoch + 1, len(self.train_loader), train_loss, train_perplexity, valid_loss, valid_perplexity))
+                    print_log('Epoch: {0}, Steps: {1} | Train Loss: {2:.4f} Train Perp: {3:.4f} Valid Loss: {4:.4f} Valid Perp: {5:.4f}\n'.format(epoch + 1, len(self.train_loader), train_loss, train_perplexity, valid_loss, valid_perplexity))
 
-                # Selected on the per-protein mean val perplexity (`val_perp_mean`), the
-                # protocol every comparison model shares (comparisons/DynamicMPNN/train.py's
-                # EarlyStopping) -- not on `valid_loss`, which pools every residue of the split
-                # into one cross-entropy. The recorder minimises whatever it is handed and saves
-                # the best weights, which `main` restores before the one test pass.
-                recorder(val_metrics['val_perp_mean'], self.method.model, self.path)
-                if recorder.early_stop:
-                    print("Early stopping")
-                    logging.info("Early stopping")
+                    # Select on mean val top-1 recovery, like the other comparison models.
+                    # Recorder minimises, so negate: a higher top-1 has to look like a lower loss.
+                    recorder(-val_metrics['val_top1_acc_mean'], self.method.model, self.path)
+                    if recorder.early_stop:
+                        print("Early stopping")
+                        logging.info("Early stopping")
+                        stop = True
+
+                epoch_times.append(time.monotonic() - epoch_start)
+                self._log({'epoch_time_s': epoch_times[-1], 'epoch': epoch})
+                if stop:
                     break
+        finally:
+            if self.run is not None and epoch_times:
+                self.run.summary['epoch_time_mean_s'] = float(np.mean(epoch_times))
+                self.run.summary['epoch_time_std_s'] = (
+                    float(np.std(epoch_times, ddof=1)) if len(epoch_times) > 1 else 0.0)
 
         best_model_path = osp.join(self.path, 'checkpoint.pth')
         self.method.model.load_state_dict(torch.load(best_model_path))
@@ -211,28 +198,19 @@ class Exp:
 
     @staticmethod
     def _metric_source(loader):
-        """``(dataset, featurizer)`` the per-protein metrics run over: the loader's frame
-        ensembles under ``--structure_source traj`` (API/traj_dataset.load_traj_data), otherwise
-        the loader's own dataset."""
+        """``(dataset, featurizer)`` the metrics run over: the loader's windows under
+        ``--structure_source traj``, otherwise the loader's own dataset."""
         if getattr(loader, 'ensembles', None) is not None:
             return loader.ensembles, loader.ensemble_featurizer
         return loader.dataset, loader.featurizer
 
     @torch.no_grad()
     def residue_metrics(self, dataset, featurizer, epoch=None, split_name='test'):
-        """One per-protein pass over a held-out split producing exactly the metric set
-        scripts/train_residue_classifier.py's `run_val` logs.
-
-        Everything is accumulated by `lib.stats_utils.ResidueMetrics` -- per-protein
-        top-1/5/10 recovery, per-protein perplexity, per-residue precision/recall/f1, the
-        amino-acid confusion matrix and the `pred_seqs` table (each design labelled by its
-        `<pdb>_<chain>` / CATH domain id) -- so PiFold's run reports the same W&B keys as
-        the sheaf model's.
+        """One pass over a held-out split. It logs the same metric set as the sheaf model's
+        `run_val`, so the W&B keys match.
         """
         self.method.model.eval()
-        # PiFold's decoder emits log-probabilities, so its per-protein negative log-likelihood
-        # is an NLL, not a cross-entropy over logits -- pass it explicitly rather than letting
-        # ResidueMetrics re-softmax an already-normalised distribution.
+        # PiFold's decoder emits log-probabilities, so score with NLL, not a cross-entropy.
         nll = torch.nn.NLLLoss()
         accumulator = ResidueMetrics(three_letter_codes(ALPHABET), val_name=split_name)
 
@@ -245,14 +223,14 @@ class Exp:
                     X, S, score, h_V, h_E, E_idx, batch_id, _, _, _ = \
                         self.method.model._get_features(S, score, X=X, mask=mask)
                     chunk_log_probs.append(self.method.model(h_V, h_E, E_idx, batch_id).cpu())
-                # Mean of the per-frame log-probs, renormalised so NLL/perplexity stay proper.
+                # Mean of the per-frame log-probs, renormalised so the NLL stays proper.
                 log_probs = torch.log_softmax(
                     average_frame_logits(torch.cat(chunk_log_probs), item['num_frames']), dim=-1)
                 target = item['target']
                 design = ''.join(ALPHABET[i] for i in log_probs.argmax(dim=1).tolist())
                 accumulator.add_protein(log_probs, target, pdb_id=item['name'],
                                          nll=nll(log_probs, target).item(), sequence=design)
-            dataset = ()  # handled above; skip the single-structure loop
+            dataset = ()  # skip the single-structure loop below
 
         for entry in tqdm(dataset, desc='designing held-out split'):
             protein = featurizer([entry])

@@ -275,7 +275,7 @@ def train_residue_classifier(args_dict):
     test_ratio = 0.15
     num_nodes = 3000 # GRU's can't do more than a batch of 2**16
     hidden_dim = 128
-    stalk_dim = 8
+    stalk_dim = 16
     num_blocks = 6
     masking_ratio = 1.0
     use_masking = masking_ratio < 1.0
@@ -315,7 +315,7 @@ def train_residue_classifier(args_dict):
     torch.manual_seed(seed)
 
     epsilon = (0.75 if ds_name=="atlas" else 7.5) # in Angstroms, atlas is in NM i.e. 10A
-    torch_rng = torch.Generator(); torch_rng = torch_rng.manual_seed(seed)
+    torch_rng = torch.Generator().manual_seed(seed)
     np_rng = np.random.default_rng(seed=seed)
 
     # set up device

@@ -1,32 +1,5 @@
-"""Evaluate a trained MapDiff (Prior_Diff) checkpoint on a dataset's held-out test split.
-
-Loads an EGNN+IPA Prior_Diff checkpoint produced by `train.py`, runs MC-DDIM inference over
-every protein in the held-out split one at a time, and computes per-protein perplexity
-and top-1/top-5/top-10 sequence recovery. Reports the mean +/- standard deviation (over
-proteins) for each metric and logs everything to Weights & Biases.
-
-Both shared datasets are supported and evaluated separately (`--ds-name`), the same splits
-scripts/train_residue_classifier.py uses. The default is the **test** split -- ATLAS's
-`cross_val` fold `--test-fold`, or mdCATH's `test` rows -- which training never saw and never
-selected on; pass `--split val` to score the validation split instead.
-`--structure-source traj` scores each protein by averaging its logits across every MD frame,
-featurizing each frame on the fly in `--featurize-workers` DataLoader workers (nothing written to
-disk), or -- with `--graph-root` -- from data/graphs_from_traj.py's saved graphs, featurizing
-missing ones there first. Otherwise each protein is
-featurized on the fly from its *relaxed* (deposited)
-structure -- `lib/relaxed_pdb.py` downloads the RCSB entry, picks the chain the dataset id
-names and crops it to the residues the trajectory covers -- then run through
-`data.generate_graph_cath.pdb2graph`, exactly as train.py's data/generate_graph_relaxed.py
-does. No precomputed graph directory is needed.
-
-Must be run in an environment with MapDiff's full dependencies (torch, torch_geometric,
-torch_scatter/torch_cluster, biopython, DSSP, wandb) -- e.g. the training
-Docker image. See eval.sub / eval.sh to run this on CHTC.
-
-Usage:
-    python eval_relaxed.py --run_dir outputs/MapDiff_atlas_run --ds-name atlas \
-        --index-csv ./atlas_cross_val_index.csv --traj-h5 ./atlas_data.h5 \
-        --wandb_key_file ./wandb_api.txt
+"""Score a trained MapDiff checkpoint on a held-out split and log the metrics to Weights & Biases.
+Needs MapDiff's full dependencies, DSSP included. See eval.sub / eval.sh to run this on CHTC.
 """
 import argparse
 import json
@@ -50,9 +23,7 @@ from model.ipa.ipa_net import IPANetPredictor
 from model.prior_diff import Prior_Diff
 from utils import enable_dropout
 
-# lib/{stats_utils,relaxed_pdb,dataset_splits}.py are copied in flat next to this file
-# (see README.md and eval.sh) -- fall back to walking up to a lib/ directory for local/dev
-# runs from inside the source tree.
+# The job copies lib/*.py in flat next to this file; source-tree runs walk up to lib/ instead.
 try:
     import dataset_splits
     import relaxed_pdb
@@ -74,8 +45,7 @@ patch_inspector_distribute()
 
 METRIC_KEYS = stats_utils.METRIC_KEYS
 
-# Fixed one-letter amino-acid order MapDiff's 20-dim one-hot (`data.x[:, :20]`)
-# is built in -- see (upstream) data/generate_graph_cath.py's `amino_acids_type`.
+# MapDiff's 20-dim one-hot uses this exact order (data/generate_graph_cath.py).
 AMINO_ACIDS = ['A', 'R', 'N', 'D', 'C', 'Q', 'E', 'G', 'H', 'I',
                'L', 'K', 'M', 'F', 'P', 'S', 'T', 'W', 'Y', 'V']
 
@@ -92,51 +62,41 @@ def create_parser():
     parser.add_argument('--ds-name', default='atlas', choices=dataset_splits.DATASETS,
                          help="Which shared dataset's held-out split to evaluate on")
     parser.add_argument('--split', default='test', choices=('test', 'val'),
-                         help="Which held-out split to score (default: the test split, which "
-                              "training neither fit nor selected on)")
+                         help="Which held-out split to score.")
     parser.add_argument('--index-csv', default=None,
                          help="Split index csv (default: the dataset's standard file name)")
     parser.add_argument('--traj-h5', default=None,
-                         help="Trajectory store, read only for each protein's reference residue "
-                              "sequence (default: the dataset's standard file name)")
+                         help="Trajectory store to read (default: the dataset's standard file name).")
     parser.add_argument('--pdb-cache', default='./pdb_cache', help="Where downloaded RCSB entries are cached")
     parser.add_argument('--structure-source', default='relaxed', choices=('relaxed', 'frame', 'traj'),
-                         help="What each protein's coordinates come from: its deposited RCSB entry "
-                              "('relaxed', the default), one frame of its MD trajectory ('frame'), or "
-                              "every frame ('traj': logits averaged across each protein's frames). "
-                              "Match whatever the checkpoint was trained on.")
+                         help="Where coordinates come from: the deposited RCSB entry ('relaxed'), "
+                              "one MD frame ('frame'), or 128-frame MD windows ('traj'). Match the "
+                              "checkpoint.")
     parser.add_argument('--graph-root', default=None,
-                         help="--structure-source traj only: read saved graphs from data/graphs_from_traj.py's "
-                              "--save-root, featurizing frames of the scored split that are not there yet "
-                              "into it first. Default: featurize every frame on the fly, nothing saved")
+                         help="--structure-source traj only: read saved graphs from here, and "
+                              "featurize any missing frame into it first.")
     parser.add_argument('--frame-stride', type=int, default=1,
-                         help="--structure-source traj only: featurize every N-th frame")
+                         help="--structure-source traj only: rejected, because a window needs every frame.")
     parser.add_argument('--max-frames', type=int, default=None,
-                         help="--structure-source traj only: at most this many evenly spaced frames per "
-                              "protein are averaged")
+                         help="--structure-source traj only: rejected, because a window needs every frame.")
     parser.add_argument('--frame-chunk', type=int, default=8,
-                         help="--structure-source traj only: frames per forward pass")
+                         help="--structure-source traj only: frames per forward pass.")
     parser.add_argument('--featurize-workers', type=int, default=8,
-                         help="--structure-source traj only: featurizing workers (frame chunks on the "
-                              "fly, or proteins with --graph-root)")
+                         help="--structure-source traj only: how many featurizing workers to start.")
     parser.add_argument('--frame-seed', type=int, default=dataset_splits.SEED,
-                         help="--structure-source frame only: seeds the per-protein frame draw. Use "
-                              "the same seed training used to score the same frames.")
+                         help="--structure-source frame only: seeds the frame draw, so use the seed "
+                              "training used.")
     parser.add_argument('--frame-index', type=int, default=None,
-                         help="--structure-source frame only: use this frame index for every protein "
-                              "instead of drawing one at random (0 = first frame)")
+                         help="--structure-source frame only: score this frame index for every protein.")
     parser.add_argument('--val-fold', type=int, default=dataset_splits.DEFAULT_VAL_FOLD,
                          help="ATLAS only: cross_val fold used as the validation split")
     parser.add_argument('--test-fold', type=int, default=dataset_splits.DEFAULT_TEST_FOLD,
                          help="ATLAS only: cross_val fold held out as the test split")
     parser.add_argument('--max_length', default=dataset_splits.MAX_LENGTH, type=int,
-                         help="Skip proteins longer than this many residues. Defaults to the cutoff "
-                              "every model trains under (lib/dataset_splits.MAX_LENGTH) -- evaluating "
-                              "without it would score MapDiff on proteins it never saw and that PiFold "
-                              "dropped too. Pass 0 to disable.")
+                         help="Skip proteins longer than this many residues, the cutoff every model "
+                              "trains under. Pass 0 to disable.")
     parser.add_argument('--ensemble_num', default=None, type=int,
-                         help="Override cfg.diffusion.ensemble_num (number of MC-dropout DDIM samples averaged "
-                              "per protein)")
+                         help="How many MC-dropout DDIM samples to average, overriding the config.")
     parser.add_argument('--ddim_steps', default=None, type=int, help="Override cfg.diffusion.ddim_steps")
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--wandb_key_file', default='./wandb_api.txt')
@@ -159,12 +119,8 @@ def find_checkpoint(run_dir):
 def load_split_entries(ds_name, index_csv, traj_h5, pdb_cache, val_fold, test_fold, max_length,
                         split='test', structure_source='relaxed', frame_seed=dataset_splits.SEED,
                         frame_index=None):
-    """Featurize every protein in `split` ('test'/'val') from its chosen structure source.
-
-    `structure_source` must match what the checkpoint was trained on -- scoring a
-    frame-trained model on deposited structures (or the reverse) measures the domain shift,
-    not the model. See data/generate_graph_relaxed.py's --structure-source.
-    """
+    """Featurize every protein in the split from its chosen structure source.
+    The source must match what the checkpoint trained on, or the score measures domain shift."""
     _, val_ids, test_ids = dataset_splits.get_splits(
         ds_name, index_csv, val_fold=val_fold, test_fold=test_fold)
     split_ids = test_ids if split == 'test' else val_ids
@@ -210,16 +166,17 @@ def load_split_entries(ds_name, index_csv, traj_h5, pdb_cache, val_fold, test_fo
 
 
 def load_traj_ensembles(args, split):
-    """Per-protein frame ensembles of the scored split: featurized on the fly
-    (`OnlineTrajEnsembles`), or -- with ``--graph-root`` -- a `TrajEnsembles` over saved graphs,
-    featurizing missing frames there first."""
+    """The scored split's 128-frame windows, featurized on the fly or read from saved graphs."""
     _, val_ids, test_ids = dataset_splits.get_splits(
         args.ds_name, args.index_csv, val_fold=args.val_fold, test_fold=args.test_fold)
     split_ids = test_ids if split == 'test' else val_ids
     traj_h5 = args.traj_h5 or dataset_splits.default_h5(args.ds_name)
+    if args.max_frames is not None or args.frame_stride != 1:
+        raise ValueError('--structure-source traj scores the sheaf model\'s 128-frame windows, '
+                         'which need every frame: drop --max-frames and --frame-stride')
     if args.graph_root is None:
         frames = OnlineTrajFrames(traj_h5, split_ids, args.ds_name, max_length=args.max_length or None,
-                                  max_frames=args.max_frames, stride=args.frame_stride, fallback=False)
+                                  fallback=False, windows=True)
         return OnlineTrajEnsembles(frames, args.frame_chunk, args.featurize_workers)
 
     from data import graphs_from_traj
@@ -227,16 +184,15 @@ def load_traj_ensembles(args, split):
     split_dir = os.path.join(args.graph_root, split_dir_name)
 
     store = traj_frames.TrajectoryStore(traj_h5)
-    entries, failures = store.index(split_ids, args.ds_name, stride=args.frame_stride, max_frames=args.max_frames,
-                                    max_length=args.max_length or None)
+    entries, failures = store.index(split_ids, args.ds_name, max_length=args.max_length or None)
     store.close()
     if failures:
         print(f'{len(failures)}/{len(split_ids)} {split} proteins had no usable trajectory: {failures}')
-    # Resumable: frames already featurized are skipped.
+    # This resumes: it skips frames that are already featurized.
     graphs_from_traj.process_split(entries, split_dir_name, split_dir, args.featurize_workers, traj_h5)
 
     return TrajEnsembles(split_dir, [p for p in split_ids if p in entries],
-                         max_length=args.max_length or None, max_frames=args.max_frames)
+                         max_length=args.max_length or None, windows=True)
 
 
 @torch.no_grad()
@@ -262,15 +218,15 @@ def protein_metrics(title, mean_logits, target):
 
 @torch.no_grad()
 def evaluate_traj(model, ensembles, frame_chunk, ensemble_num, ddim_steps, device):
-    """Per protein: MC-sample mean on every frame, then the mean across frames."""
+    """Per window: MC-sample mean on every frame, then the mean across the window's frames."""
     per_protein = []
     if isinstance(ensembles, OnlineTrajEnsembles):
-        loader = ensembles  # already yields per-protein items, featurizing in its own workers
+        loader = ensembles  # this already yields items and featurizes in its own workers
     else:
         loader = torch.utils.data.DataLoader(ensembles, batch_size=1, shuffle=False, num_workers=4,
                                              collate_fn=EnsembleCollator(chunk_size=frame_chunk))
     for item in tqdm(loader, desc='evaluating held-out split (frame-averaged)'):
-        # Consume every chunk before reading num_frames/target (filled in as chunks are featurized).
+        # Consume every chunk first: num_frames and target fill in as the chunks arrive.
         frame_logits = [mc_logits(model, g, ipa, ensemble_num, ddim_steps, device) for g, ipa in item['chunks']]
         if not frame_logits:
             print(f"{item['name']}: no frame could be featurized, skipping")
@@ -336,8 +292,7 @@ def main():
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint['model'], strict=True)
     model.eval()
-    # MC-dropout ensembling drives mc_ddim_sample's uncertainty estimate, so dropout must stay
-    # active even in eval mode -- matches trainer.py's test() and model_inference.ipynb.
+    # mc_ddim_sample needs dropout active in eval mode, like trainer.py's test() does.
     enable_dropout(model)
 
     ensemble_num = args.ensemble_num or cfg.diffusion.ensemble_num
@@ -358,7 +313,7 @@ def main():
         per_protein = evaluate_traj(model, entries, args.frame_chunk, ensemble_num, ddim_steps, device)
     else:
         per_protein = evaluate(model, entries, CollatorDiff(), ensemble_num, ddim_steps, device)
-    # ddof=1 (sample std) matches this script's previous hand-rolled aggregation.
+    # ddof=1 gives the sample standard deviation, as this script always reported.
     summary = stats_utils.summarize_per_protein(per_protein, METRIC_KEYS, ddof=1)
 
     print(json.dumps(summary, indent=2))
@@ -385,8 +340,7 @@ def main():
     )
     run.log(summary)
     stats_utils.log_per_protein_table(per_protein, METRIC_KEYS)
-    # The designs, in the same table trainer.py logs via ResidueMetrics.to_log_dict:
-    # `test_pred_seqs` (bare `pred_seqs` for val), columns pdb / seq.
+    # The designs go in the same table trainer.py logs, with columns pdb and seq.
     import wandb
     run.log({'pred_seqs' if args.split == 'val' else '{}_pred_seqs'.format(args.split): wandb.Table(
         columns=['pdb', 'seq'], data=[[p['title'], p['design']] for p in per_protein])})

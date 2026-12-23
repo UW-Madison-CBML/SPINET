@@ -50,10 +50,5 @@ traj_h5: null
 # DataLoader workers for training and for each val/test ensemble stream when online (each runs
 # DSSP, ~0.1 CPU-s per frame); keep request_cpus above this.
 loader_workers: 16
-# Frames per protein in each test ensemble (evenly spaced); null = every frame.
-eval_max_frames: null
-# The same for validation, which runs every epoch (ensemble_num DDIM samples on every frame,
-# plus featurizing it when online); null = eval_max_frames.
-val_max_frames: 16
-# Frames per forward pass when running a protein's ensemble.
+# Frames per forward pass when running a window's 128 frames.
 eval_chunk_size: 8

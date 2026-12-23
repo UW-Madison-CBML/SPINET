@@ -1,22 +1,7 @@
-"""Single trainer driving both of MapDiff's training stages against ATLAS:
-
-  1. `fit_prior()`  -- mask-prior IPA pretraining (was `mask_ipa_pretrain.py` +
-     `trainer/mask_ipa_trainer.py`).
-  2. `train()` / `test()` -- denoising diffusion training (was `main.py` +
-     `trainer/trainer.py`), fine-tuning the same prior model in place.
-
-Both stages log to a single Weights & Biases run (no more comet_ml). Validation
-(`train()`) and `test()` report MapDiff's own metrics (median/mean recovery,
-BLOSUM NSSR) *and*, under the same keys, the full metric set
-`scripts/train_residue_classifier.py`'s `run_val` logs -- per-protein top-1/5/10
-recovery, perplexity, per-residue precision/recall/f1, an amino-acid confusion
-matrix and a `pred_seqs` table of every design keyed by `<pdb>_<chain>`. That
-set is built by `lib.stats_utils.ResidueMetrics`, which is what keeps the three
-comparison models and the sheaf model reporting the same thing.
-"""
 import copy
 import datetime
 import os
+import time
 
 import numpy as np
 import torch
@@ -87,7 +72,7 @@ class MapDiffTrainer:
 
         Path(self.output_dir + '/model/').mkdir(parents=True, exist_ok=True)
 
-        # ---- stage 1: mask-prior IPA pretraining ----
+        # mask-prior IPA diffusion
         self.prior_model = prior_model.to(self.device)
         self.prior_optimizer = prior_optimizer
         self.prior_scheduler = prior_scheduler
@@ -96,7 +81,7 @@ class MapDiffTrainer:
         self.prior_step = 0
         self.prior_train_table = PrettyTable(["# Epoch", "# Step", "Train_loss"])
 
-        # ---- stage 2: denoising diffusion training ----
+        # denoising diffusion training
         self.model = diffusion_model.to(self.device)
         self.num_samples = num_samples
         self.ensemble_num = ensemble_num
@@ -118,14 +103,14 @@ class MapDiffTrainer:
         self.best_val_epoch = 0
         self.step = 0
         self.epoch = 0
-        # `best_val_perplexity` is the per-protein mean val perplexity (ResidueMetrics'
-        # `val_perp_mean`); `best_val_recovery` is just the median recovery at that epoch.
+        # `best_val_top1` selects; `best_val_recovery` and `best_val_perplexity` just record
+        # the median recovery and mean perplexity at that epoch.
         self.best_val_recovery, self.best_val_perplexity = 0, float('inf')
+        self.best_val_top1 = 0.0
         self.best_model = None
-        # Early stopping on val perplexity -- the protocol every comparison model shares (see
-        # comparisons/DynamicMPNN/train.py's EarlyStopping) -- with patience counted in epochs
         # (validation only runs every `save_and_sample_every` epochs, so patience is effectively
         # rounded up to that). `None` disables it; the best val epoch is still what test scores.
+        # A higher top-1 is better, so `early_stopping_min_delta` is the increase a new best needs.
         self.early_stopping_patience = early_stopping_patience
         self.early_stopping_min_delta = early_stopping_min_delta
 
@@ -189,10 +174,6 @@ class MapDiffTrainer:
                 g_batch, ipa_batch = batch
                 logits = self._mc_logits(model, g_batch, ipa_batch)
                 yield logits, g_batch.x.cpu(), g_batch.batch.cpu().numpy(), self._batch_names(g_batch)
-
-    # ------------------------------------------------------------------
-    # Stage 1: mask-prior IPA pretraining
-    # ------------------------------------------------------------------
 
     def _prior_train_epoch(self):
         self.prior_model.train()
@@ -268,20 +249,27 @@ class MapDiffTrainer:
         trained weights with no checkpoint round-trip needed."""
         epochs = self.config.mask_train.train_epochs
         save_epochs = self.config.mask_train.save_epochs
+        epoch_times = []
         for _ in range(epochs):
+            epoch_start = time.monotonic()
             train_loss, metrics = self._prior_train_epoch()
             self.prior_train_table.add_row([self.prior_epoch, self.prior_step, train_loss.item()])
+            epoch_dt = time.monotonic() - epoch_start
+            epoch_times.append(epoch_dt)
             if self.wandb_run:
-                self.wandb_run.log({f'pretrain_{k}': v for k, v in metrics.items()} | {'pretrain_epoch': self.prior_epoch})
+                self.wandb_run.log({f'pretrain_{k}': v for k, v in metrics.items()}
+                                   | {'pretrain_epoch': self.prior_epoch,
+                                      'pretrain_epoch_time_s': epoch_dt, 'epoch': self.prior_epoch})
             if self.prior_epoch % save_epochs == 0 and self.prior_epoch > 10:
                 self._save_prior(mode='curr')
             torch.cuda.empty_cache()
+        if self.wandb_run and epoch_times:
+            self.wandb_run.summary['pretrain_epoch_time_mean_s'] = float(np.mean(epoch_times))
+            self.wandb_run.summary['pretrain_epoch_time_std_s'] = (
+                float(np.std(epoch_times, ddof=1)) if len(epoch_times) > 1 else 0.0)
         self._save_prior(mode='last')
         print("Stage 1 (mask-prior IPA pretraining) complete")
 
-    # ------------------------------------------------------------------
-    # Stage 2: denoising diffusion training
-    # ------------------------------------------------------------------
 
     def save(self, save_epochs, save_steps, mode='best'):
         config_dict = OmegaConf.to_container(self.config, resolve=True)
@@ -349,21 +337,24 @@ class MapDiffTrainer:
                     'val_median_recovery': median_recovery, 'val_mean_recovery': mean_recovery,
                 })
 
-            # Selected on the per-protein mean perplexity -- `val_perp_mean` in the dict logged
-            # above, the same number DynamicMPNN and PiFold select on -- not on `perplexity`,
-            # which pools every residue of the split into one cross-entropy.
+            # Selected on the per-protein mean top-1 recovery -- `val_top1_acc_mean` in the dict
+            # logged above -- not on `full_recovery`, which pools every residue into one number.
+            val_top1 = torch.tensor(metrics.acc_top_1).mean().item()
             val_perp_mean = torch.exp(torch.tensor(metrics.losses)).mean().item()
-            if val_perp_mean < self.best_val_perplexity - self.early_stopping_min_delta:
+            if val_top1 > self.best_val_top1 + self.early_stopping_min_delta:
                 self.best_model = copy.deepcopy(self.model)
                 self.best_val_step = self.step
                 self.best_val_epoch = self.epoch
                 self.best_val_recovery = median_recovery
                 self.best_val_perplexity = val_perp_mean
+                self.best_val_top1 = val_top1
 
     def train(self):
         """Stage 2: denoising diffusion training, seeded by (and jointly
         fine-tuning) the mask-prior IPA model trained in `fit_prior()`."""
         epoch_total_loss = 0
+        epoch_times = []
+        epoch_start = time.monotonic()
         with tqdm(initial=self.step, total=self.train_num_steps, desc="[Diffusion]") as pbar:
             while self.step < self.train_num_steps:
                 self.model.train()
@@ -391,6 +382,11 @@ class MapDiffTrainer:
                     self.epoch += 1
                     self.train_table.add_row([self.epoch, self.step, epoch_total_loss / self.iter_one_epoch])
                     epoch_total_loss = 0
+                    epoch_dt = time.monotonic() - epoch_start
+                    epoch_times.append(epoch_dt)
+                    if self.wandb_run:
+                        self.wandb_run.log({'diffusion_epoch_time_s': epoch_dt, 'epoch': self.epoch})
+                    epoch_start = time.monotonic()
                     torch.cuda.empty_cache()
 
                 pbar.update(1)
@@ -403,7 +399,12 @@ class MapDiffTrainer:
         if self.wandb_run:
             self.wandb_run.log({'best_val_median_recovery': self.best_val_recovery,
                                  'best_val_perp_mean': self.best_val_perplexity,
+                                 'best_val_top1_acc_mean': self.best_val_top1,
                                  'best_val_epoch': self.best_val_epoch})
+            if epoch_times:
+                self.wandb_run.summary['diffusion_epoch_time_mean_s'] = float(np.mean(epoch_times))
+                self.wandb_run.summary['diffusion_epoch_time_std_s'] = (
+                    float(np.std(epoch_times, ddof=1)) if len(epoch_times) > 1 else 0.0)
         self.save(self.best_val_epoch, self.best_val_step, mode='best')
         self.save(self.epoch, self.step, mode='last')
 
@@ -413,9 +414,9 @@ class MapDiffTrainer:
         epochs_since_best = self.epoch - self.best_val_epoch
         if epochs_since_best < self.early_stopping_patience:
             return False
-        print(f'Early stopping at epoch {self.epoch}: val perplexity has not improved by more than '
-              f'{self.early_stopping_min_delta} in {epochs_since_best} epochs '
-              f'(best {self.best_val_perplexity:.4f} at epoch {self.best_val_epoch})')
+        print(f'Early stopping at epoch {self.epoch}: val top-1 recovery has not improved by more '
+              f'than {self.early_stopping_min_delta} in {epochs_since_best} epochs '
+              f'(best {self.best_val_top1:.4f} at epoch {self.best_val_epoch})')
         if self.wandb_run:
             self.wandb_run.log({'early_stopped_epoch': self.epoch, 'epoch': self.epoch})
         return True

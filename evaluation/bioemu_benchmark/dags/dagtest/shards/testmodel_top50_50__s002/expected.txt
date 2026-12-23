@@ -1,0 +1,2 @@
+/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/runs/testmodel_top50_50/outputs/batch_0004.tar.gz
+/home/cmikulski/SPINET/evaluation/bioemu_benchmark/dags/dagtest/runs/testmodel_top50_50/outputs/batch_0005.tar.gz

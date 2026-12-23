@@ -1,0 +1,8 @@
+run_folder:      native_top50_50
+kind:            sample
+chunks expected: 3
+archives found:  3
+chunks ok:       3
+failed chunks:   none
+min yield:       0.95
+verdict:         PASS

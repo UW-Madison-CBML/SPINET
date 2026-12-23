@@ -6,7 +6,6 @@ universe = docker
 file = mdcath_laplacians.h5
 shell = ./interpret_sheaves.sh $(file)
 
-#  queue number assigned to this set of jobs at the time of submission.
 log = logs/interpret_sheaves_$(Cluster)_$(Process).log
 error = logs/interpret_sheaves_$(Cluster)_$(Process).err
 output = logs/interpret_sheaves_$(Cluster)_$(Process).out
