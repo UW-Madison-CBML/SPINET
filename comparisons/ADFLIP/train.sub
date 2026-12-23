@@ -1,0 +1,56 @@
+universe                = docker
+docker_image            = cmikulski4/adflip:v1
+
+ResearchDrive           = pelican://chtc.wisc.edu/researchdrive/dbhaskar3/CHTC/sheaf_protein_dynamics
+
+if ! defined DS_NAME
+  DS_NAME               = MDCATH
+endif
+if ! defined DS_H5
+  DS_H5                 = $(ResearchDrive)/mdcath_spinet_320_0_v2.h5
+endif
+if ! defined DS_CSV
+  DS_CSV                = $(ResearchDrive)/mdcath_clean_topo_split.csv
+endif
+if ! defined ADFLIP_TARBALL
+  ADFLIP_TARBALL        = ./ADFLIP.tar.gz
+endif
+if ! defined SPLIT
+  SPLIT                 = test
+endif
+if ! defined STRUCTURE_SOURCE
+  STRUCTURE_SOURCE      = frame
+endif
+if ! defined N_STATES
+  N_STATES              = 32
+endif
+if ! defined LIMIT
+  LIMIT                 = 0
+endif
+
+executable              = eval_pretrained.sh
+environment             = "DS_H5_FILE=$Fnx(DS_H5) DS_CSV_FILE=$Fnx(DS_CSV)"
+arguments               = --data-name $(DS_NAME) --traj-h5 ./$Fnx(DS_H5) --index-csv ./$Fnx(DS_CSV) --split $(SPLIT) --structure-source $(STRUCTURE_SOURCE) --n-states $(N_STATES) --limit $(LIMIT) --res-dir ./results --wandb-key-file ./wandb_api.txt
+
+transfer_input_files    = train.sh, train.py, multi_state.py, $(ADFLIP_TARBALL), ../../../api_keys.txt, ../../lib/relaxed_pdb.py, ../../lib/traj_frames.py, ../../lib/dataset_splits.py, ../../lib/stats_utils.py, $(DS_H5), $(DS_CSV)
+
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+transfer_output_files   = results
+transfer_output_remaps  = "results = ../results/pretrained_$(DS_NAME)_$(SPLIT)_$(STRUCTURE_SOURCE)_$(N_STATES)states_$(Cluster)_$(Process)"
+
+log                     = logs/eval_pretrained_$(DS_NAME)_$(N_STATES)states_$(Cluster)_$(Process).log
+output                  = logs/eval_pretrained_$(DS_NAME)_$(N_STATES)states_$(Cluster)_$(Process).out
+error                   = logs/eval_pretrained_$(DS_NAME)_$(N_STATES)states_$(Cluster)_$(Process).err
+
+request_gpus            = 1
+request_cpus            = 8
+request_memory          = 128GB
+request_disk            = 128GB
+
++WantGPULab             = true
++GPUJobLength           = "long"
+
+Requirements            = (Target.HasCHTCStaging == true) && (Machine == "bhaskargpu4000.chtc.wisc.edu" || TARGET.GPUs_DeviceName == "NVIDIA H200" || TARGET.GPUs_DeviceName == "NVIDIA H200 NVL")
+
+queue 1

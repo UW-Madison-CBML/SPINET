@@ -1,30 +1,3 @@
-# CHTC HTCondor submit file: zero-shot evaluation of the PRE-TRAINED ADFLIP weights (ICML 2025,
-# `results/weights/ADFLIP_v1.pt` from the upstream release) on our held-out split -- no training.
-# See eval_pretrained.py's docstring. There is no train.sub counterpart: ADFLIP's released
-# checkpoint is trained on ~149K PDB entries, so retraining it on our data is a different
-# experiment, and the training-overlap caveat is reported per run instead (N_STATES aside, look
-# for `adflip_training_overlap` in the summary).
-#
-# N_STATES is the axis the reviewer asked about, and the two rows of the paper's Table 3:
-#
-#   condor_submit eval_pretrained.sub N_STATES=1    # "ADFLIP single"   (= upstream adaptive_sample)
-#   condor_submit eval_pretrained.sub N_STATES=8    # "ADFLIP multiple" (= Algorithm 1)
-#
-# Defaults to the mdCATH 320 K store with the cleaned topology split; for ATLAS:
-#
-#   condor_submit eval_pretrained.sub DS_NAME=ATLAS \
-#       DS_H5='$(ResearchDrive)/atlas_data.h5' \
-#       DS_CSV='$(ResearchDrive)/atlas_cross_val_index.csv'
-#
-# Other knobs: SPLIT=valid, STRUCTURE_SOURCE=relaxed (forces one state), LIMIT=2 for a smoke
-# test, ADFLIP_TARBALL='$(ResearchDrive)/...'.
-# (Each is set under `if ! defined` -- condor_submit applies command-line macros BEFORE parsing
-# this file, so a bare assignment here would silently win over the override.)
-#
-# Submit (transfer_output_remaps below writes into ../results, which HTCondor will not create
-# for you -- same destination ../PiFold/eval_pretrained.sub uses):
-#   mkdir -p logs ../results && condor_submit eval_pretrained.sub
-
 universe                = docker
 docker_image            = cmikulski4/adflip:v1
 
@@ -39,10 +12,6 @@ endif
 if ! defined DS_CSV
   DS_CSV                = $(ResearchDrive)/mdcath_clean_topo_split.csv
 endif
-# The checkout, its released checkpoint and PIPPack's side-chain weights, tarred together --
-# eval_pretrained.sh extracts it to ./ADFLIP and refuses to start if the PIPPack weights are
-# missing from it. Build with:
-#   tar -czf ADFLIP.tar.gz -C comparisons/ADFLIP ADFLIP
 if ! defined ADFLIP_TARBALL
   ADFLIP_TARBALL        = ./ADFLIP.tar.gz
 endif
