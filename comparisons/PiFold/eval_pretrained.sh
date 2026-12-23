@@ -1,12 +1,14 @@
 #!/bin/bash
 # Entry point run inside the PiFold Docker container by HTCondor (or locally) for
-# eval_pretrained.sub: zero-shot scoring of released PiFold weights on our held-out split.
+# eval_pretrained.sub: scoring a trained PiFold checkpoint on our held-out split (by default
+# our from-scratch mdCATH-320K run, averaged over each protein's whole trajectory).
 #
 # Same extract + overlay as train.sh (pristine PiFold.tar.gz, this folder's API/ + parser.py +
 # eval_pretrained.py and lib/ copied on top), then runs eval_pretrained.py. Everything after
 # 'eval_pretrained.sh' is forwarded straight to it, e.g.:
 #
-#   ./eval_pretrained.sh --checkpoint ./results.pt --data_name MDCATH --data_root ./
+#   ./eval_pretrained.sh --checkpoint ./checkpoint.pth --data_name MDCATH --data_root ./ \
+#       --structure_source traj
 #
 set -euo pipefail
 
