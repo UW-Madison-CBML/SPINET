@@ -245,19 +245,6 @@ def load_frame_structures(protein_ids, traj_h5_path, seed=0, frame_index=None, v
             len(failures), len(protein_ids)))
     return records, failures
 
-
-# ---------------------------------------------------------------------------------------------
-# Every frame of every trajectory
-#
-# The single-frame loader above answers "relaxed vs. one MD frame". What follows serves the
-# *all-frames* setup instead: a static model is trained on every (protein, frame) pair -- each
-# frame is just another structure with the same sequence -- and evaluated per protein by running
-# it on every frame and averaging the logits across frames. A protein's frames are pooled over
-# every trajectory (replica) the sheaf model uses for it. Shared by the comparisons'
-# dataloaders (comparisons/MapDiff/dataloader/traj_dataset.py,
-# comparisons/PiFold/API/traj_dataset.py) so they all see the same frames.
-# ---------------------------------------------------------------------------------------------
-
 def sheaf_windows(num_frames, ds_name):
     """Cut 128-frame windows from trajectory."""
     cap = dataset_splits.TRAJ_LEN[ds_name.lower()]
@@ -294,10 +281,6 @@ def select_frames(num_frames, stride=1, max_frames=None):
     return [int(i) for i in indices]
 
 
-# A frame key ``(group path, frame index)`` as a file name, for featurizers that write one file per
-# frame (MapDiff's data/graphs_from_traj.py): ``<group below the protein id, '/' -> '+'>__<frame>.pt``,
-# e.g. ``1a0a_A/temp_1/1a0a_A_R1`` frame 12 -> ``temp_1+1a0a_A_R1__00012.pt``. A group that *is*
-# the protein's top-level group is written as ``root``.
 _ROOT_TOKEN = "root"
 
 
