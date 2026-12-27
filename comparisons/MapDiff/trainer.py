@@ -1,6 +1,8 @@
 import copy
 import datetime
 import os
+import random
+import sys
 import time
 
 import numpy as np
@@ -16,9 +18,6 @@ from utils import inf_iterator, enable_dropout, cal_stats_metric
 
 from dataloader.traj_dataset import average_frame_logits
 
-# lib/stats_utils.py is copied in flat next to this file (see ../README.md and
-# train.sh) -- fall back to walking up to a lib/ directory for local/dev runs
-# from inside the source tree.
 try:
     from stats_utils import ResidueMetrics, three_letter_codes
 except ImportError:
@@ -30,10 +29,6 @@ except ImportError:
             break
     from stats_utils import ResidueMetrics, three_letter_codes
 
-# Fixed one-letter amino-acid order MapDiff's 20-dim one-hot (`data.x[:, :20]`)
-# is built in -- see (upstream) data/generate_graph_cath.py's
-# `amino_acids_type` / evaluator.py's `blosum_aa_order`, both of which use
-# this exact order.
 AMINO_ACIDS = ['A', 'R', 'N', 'D', 'C', 'Q', 'E', 'G', 'H', 'I',
                'L', 'K', 'M', 'F', 'P', 'S', 'T', 'W', 'Y', 'V']
 
@@ -121,6 +116,18 @@ class MapDiffTrainer:
         # Only used to head the LaTeX summary row `ResidueMetrics.summary_line` prints, the
         # same one scripts/train_residue_classifier.py's `run_val` ends with.
         self.num_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+
+        # self-checkpoint for htcondor
+        self.checkpoint_dir = os.environ.get('MAPDIFF_CKPT_DIR', './outputs/checkpoint')
+        self.checkpoint_path = os.path.join(self.checkpoint_dir, 'resume.pt')
+        self.checkpoint_every_epochs = int(os.environ.get('MAPDIFF_CKPT_EVERY_EPOCHS', '1'))
+        _budget = os.environ.get('MAPDIFF_WALL_BUDGET_S', '').strip()
+        self.wall_budget_s = float(_budget) if _budget else None
+        self.checkpoint_exit_code = int(os.environ.get('MAPDIFF_CKPT_EXIT_CODE', '85'))
+        self._wall_start = time.monotonic()
+        Path(self.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+
+        self.resumed_stage = self.load_checkpoint()
 
     @staticmethod
     def _batch_names(g_batch):
@@ -228,6 +235,114 @@ class MapDiffTrainer:
               f"replace_loss={replace_loss.item():.4f} keep_loss={keep_loss.item():.4f}")
         return all_loss, metrics
 
+    # ---- self-checkpoint / resume ------------------------------------------------------
+
+    def _checkpoint_state(self, stage):
+        """Everything needed to carry on from the top of the next epoch.
+
+        The dataloader iterator position is deliberately not saved -- `inf_iterator` reshuffles
+        anyway, and for `dataset.all_frames=true` each epoch draws a fresh set of frames, so
+        resuming mid-epoch would buy nothing.
+        """
+        return {
+            'stage': stage,
+            'prior_epoch': self.prior_epoch,
+            'prior_step': self.prior_step,
+            'prior_model': self.prior_model.state_dict(),
+            'prior_opt': self.prior_optimizer.state_dict(),
+            'prior_sched': self.prior_scheduler.state_dict() if self.prior_scheduler else None,
+            'epoch': self.epoch,
+            'step': self.step,
+            'model': self.model.state_dict(),
+            'opt': self.optimizer.state_dict(),
+            'sched': self.scheduler.state_dict() if self.scheduler else None,
+            'best_model': self.best_model.state_dict() if self.best_model is not None else None,
+            'best_val_step': self.best_val_step,
+            'best_val_epoch': self.best_val_epoch,
+            'best_val_recovery': self.best_val_recovery,
+            'best_val_perplexity': self.best_val_perplexity,
+            'best_val_top1': self.best_val_top1,
+            'rng': {
+                'python': random.getstate(),
+                'numpy': np.random.get_state(),
+                'torch': torch.get_rng_state(),
+                'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            },
+        }
+
+    def _save_checkpoint(self, stage):
+        """Write the resume checkpoint atomically: an eviction part-way through the write must
+        not leave a truncated file that the next attempt would then refuse to load."""
+        tmp = self.checkpoint_path + '.tmp'
+        torch.save(self._checkpoint_state(stage), tmp)
+        os.replace(tmp, self.checkpoint_path)
+        print(f'>>> checkpoint written (stage={stage} prior_epoch={self.prior_epoch} '
+              f'epoch={self.epoch} step={self.step})', flush=True)
+
+    def load_checkpoint(self):
+        """Restore the checkpoint left by an earlier attempt, if there is one.
+
+        Returns the stage it stopped in ('prior' or 'diffusion'), else None.
+        """
+        if not os.path.exists(self.checkpoint_path):
+            return None
+        # map_location='cpu' keeps the RNG tensors on CPU, where `set_rng_state` wants them;
+        # `load_state_dict` copies into the already-placed module params regardless.
+        ckpt = torch.load(self.checkpoint_path, map_location='cpu', weights_only=False)
+
+        self.prior_epoch = ckpt['prior_epoch']
+        self.prior_step = ckpt['prior_step']
+        self.prior_model.load_state_dict(ckpt['prior_model'])
+        self.prior_optimizer.load_state_dict(ckpt['prior_opt'])
+        if self.prior_scheduler and ckpt.get('prior_sched'):
+            self.prior_scheduler.load_state_dict(ckpt['prior_sched'])
+
+        self.epoch = ckpt['epoch']
+        self.step = ckpt['step']
+        self.model.load_state_dict(ckpt['model'])
+        self.optimizer.load_state_dict(ckpt['opt'])
+        if self.scheduler and ckpt.get('sched'):
+            self.scheduler.load_state_dict(ckpt['sched'])
+
+        if ckpt.get('best_model') is not None:
+            self.best_model = copy.deepcopy(self.model)
+            self.best_model.load_state_dict(ckpt['best_model'])
+        self.best_val_step = ckpt['best_val_step']
+        self.best_val_epoch = ckpt['best_val_epoch']
+        self.best_val_recovery = ckpt['best_val_recovery']
+        self.best_val_perplexity = ckpt['best_val_perplexity']
+        self.best_val_top1 = ckpt['best_val_top1']
+
+        rng = ckpt.get('rng') or {}
+        if rng.get('python') is not None:
+            random.setstate(rng['python'])
+        if rng.get('numpy') is not None:
+            np.random.set_state(rng['numpy'])
+        if rng.get('torch') is not None:
+            torch.set_rng_state(rng['torch'])
+        if rng.get('cuda') is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(rng['cuda'])
+
+        print(f'>>> resuming from {self.checkpoint_path} (stage={ckpt["stage"]} '
+              f'prior_epoch={self.prior_epoch} epoch={self.epoch} step={self.step})', flush=True)
+        return ckpt['stage']
+
+    def _maybe_checkpoint_and_exit(self, stage):
+        """Give the slot back before it takes it: once the wall budget is spent, checkpoint and
+        exit with `checkpoint_exit_code` so Condor transfers the checkpoint and requeues the
+        job, rather than letting the hard limit evict it with nothing to show for the run."""
+        if self.wall_budget_s is None:
+            return
+        elapsed = time.monotonic() - self._wall_start
+        if elapsed < self.wall_budget_s:
+            return
+        self._save_checkpoint(stage)
+        print(f'>>> wall budget spent ({elapsed:.0f}s >= {self.wall_budget_s:.0f}s); exiting '
+              f'{self.checkpoint_exit_code} to checkpoint and requeue', flush=True)
+        if self.wandb_run:
+            self.wandb_run.finish(exit_code=0)
+        sys.exit(self.checkpoint_exit_code)
+
     def _save_prior(self, mode='last'):
         config_dict = OmegaConf.to_container(self.config, resolve=True)
         data = {
@@ -250,7 +365,7 @@ class MapDiffTrainer:
         epochs = self.config.mask_train.train_epochs
         save_epochs = self.config.mask_train.save_epochs
         epoch_times = []
-        for _ in range(epochs):
+        while self.prior_epoch < epochs:
             epoch_start = time.monotonic()
             train_loss, metrics = self._prior_train_epoch()
             self.prior_train_table.add_row([self.prior_epoch, self.prior_step, train_loss.item()])
@@ -263,6 +378,9 @@ class MapDiffTrainer:
             if self.prior_epoch % save_epochs == 0 and self.prior_epoch > 10:
                 self._save_prior(mode='curr')
             torch.cuda.empty_cache()
+            if self.prior_epoch % self.checkpoint_every_epochs == 0:
+                self._save_checkpoint('prior')
+            self._maybe_checkpoint_and_exit('prior')
         if self.wandb_run and epoch_times:
             self.wandb_run.summary['pretrain_epoch_time_mean_s'] = float(np.mean(epoch_times))
             self.wandb_run.summary['pretrain_epoch_time_std_s'] = (
@@ -302,9 +420,6 @@ class MapDiffTrainer:
             all_logits = torch.tensor([])
             all_seq = torch.tensor([])
             recovery = []
-            # Everything scripts/train_residue_classifier.py's `run_val` logs, under the same
-            # keys -- per-protein top-1/5/10, perplexity, per-residue precision/recall/f1, the
-            # confusion matrix and the `pred_seqs` table (see lib/stats_utils.py).
             metrics = ResidueMetrics(three_letter_codes(AMINO_ACIDS), val_name='val')
 
             for batch_logits, batch_seq, batch_idx, batch_names in self._eval_batches(
@@ -386,8 +501,13 @@ class MapDiffTrainer:
                     epoch_times.append(epoch_dt)
                     if self.wandb_run:
                         self.wandb_run.log({'diffusion_epoch_time_s': epoch_dt, 'epoch': self.epoch})
-                    epoch_start = time.monotonic()
                     torch.cuda.empty_cache()
+                    # Before `epoch_start` is reset, so checkpoint-write time is not billed to
+                    # the next epoch's reported duration.
+                    if self.epoch % self.checkpoint_every_epochs == 0:
+                        self._save_checkpoint('diffusion')
+                    self._maybe_checkpoint_and_exit('diffusion')
+                    epoch_start = time.monotonic()
 
                 pbar.update(1)
                 if self.step != 0 and self.step % (self.save_and_sample_every * self.iter_one_epoch) == 0:
