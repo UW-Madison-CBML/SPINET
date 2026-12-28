@@ -1,37 +1,30 @@
 import torch
 from torch_geometric.data import Batch
-from residue_model import NodeSheafAttentionClassifier
+from spinet_model import NodeSheafClassifier
 
 def test_full_architecture():
-    # 1. Define Dummy Hyperparameters
+    # Define Dummy Hyperparameters
     device = torch.device('cpu')
-    input_size = 3          # Pure (x,y,z) trajectories
-    num_classes = 22        # Amino acids + 2
+    num_classes = 22
     hidden_dim = 64
     stalk_dim = 16
     num_blocks = 2
     num_heads = 4
     
     print("Initializing model...")
-    model = NodeSheafAttentionClassifier(
-        input_size=input_size,
-        num_classes=num_classes,
+    model = NodeSheafClassifier(
         hidden_dim=hidden_dim,
         stalk_dim=stalk_dim,
         num_blocks=num_blocks,
         num_heads=num_heads,
-        ablate_sheaves=False # Keep sheaves enabled to test the hardest paths
+        ablate_sheaves=False
     ).to(device)
     model.eval() 
 
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Total num params: {total_params}")
 
-    # 2. Construct a Dummy Batch
     print("Constructing dummy PyG Batch...")
-    # Simulating a batch of 2 graphs (proteins)
-    # Graph 1: 5 nodes, true sequence length of 20
-    # Graph 2: 4 nodes, true sequence length of 15
     total_nodes = 9
     max_seq_len = 20
     
@@ -67,7 +60,7 @@ def test_full_architecture():
         node_mask=node_mask
     ).to(device)
 
-    # 3. Run Forward Pass
+    # Run Forward Pass
     print("Running forward pass...\n")
     with torch.no_grad():
         #try:

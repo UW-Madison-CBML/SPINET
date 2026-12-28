@@ -107,7 +107,7 @@ class SheafAttentionLearner(nn.Module):
         super().__init__()
         self.input_dim = input_dim
         self.stalk_dim = stalk_dim
-        self.lin = nn.Linear(2*self.input_dim, 2*self.stalk_dim) # TODO is this too much?
+        self.lin = nn.Linear(2*self.input_dim, 2*self.stalk_dim)
         self.map_learner = nn.Linear(2*self.stalk_dim, self.stalk_dim ** 2)
 
     def forward(self, x, edge_index):
@@ -322,7 +322,7 @@ class EdgeToNodeAgg(MessagePassing):
 class InitDynamicsEmbedding(MessagePassing):
     """Temporal embedding layer. Can use transformer or GRU."""
     EDGE_CHUNK = 50_000
-    def __init__(self, node_dim, edge_dim, hidden_dim, stalk_dim, atoms, atom_indices, frame_origin="CA", ablate_sheaves=False, ablate_edge_features=False, restriction_map_type="arbitrary"):
+    def __init__(self, node_dim, edge_dim, hidden_dim, stalk_dim, atoms, atom_indices, frame_origin="CA", ablate_sheaves=False, ablate_edge_features=False, restriction_map_type="arbitrary", temp_agg_method="transformer"):
         super().__init__(aggr='sum', node_dim=0)
         self.input_dim = node_dim
         self.edge_dim = edge_dim
@@ -347,9 +347,9 @@ class InitDynamicsEmbedding(MessagePassing):
 
         self.mlp = nn.Sequential(nn.Linear(self.hidden_dim, self.hidden_dim), nn.ReLU(), nn.Linear(self.hidden_dim, self.hidden_dim))
 
-        if temp_agg == "gru":
+        if temp_agg_method == "gru":
             self.node_temporal_product = nn.GRU(self.hidden_dim, self.hidden_dim, batch_first=True)
-        elif temp_agg == "transformer":
+        elif temp_agg_method == "transformer":
             self.node_temporal_product = nn.TransformerEncoderLayer(self.hidden_dim, nhead=8, norm_first=True, bias=True)
 
         self.temp_mlp = nn.Sequential(nn.Linear(self.hidden_dim, self.hidden_dim), nn.ReLU(), nn.Linear(self.hidden_dim,self.hidden_dim))
