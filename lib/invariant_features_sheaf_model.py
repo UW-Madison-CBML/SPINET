@@ -306,6 +306,87 @@ class SheafResidualSAN(nn.Module):
         else:
             return data
 
+# RoPE by Su et al.
+class RoPE(torch.nn.Module):
+    def __init__(self, kq_dim=32, theta=1e4): # sequences are not super long, keep theta smaller
+        super().__init__()
+        assert (kq_dim & 1) == 0, "kq_dim must be even"
+        self.kq_dim=kq_dim
+        self.theta=theta
+
+    def forward(self, keys, queries):
+        keys = keys.reshape(*keys.shape[:-1], self.kq_dim//2, 2)
+        queries = queries.reshape(*queries.shape[:-1], self.kq_dim//2, 2)
+
+        # calculate rotatiosn
+        exponents = (-1/(self.kq_dim//2)) * torch.arange(self.kq_dim//2, device = keys.device)# d//2
+        angle_generators = torch.tensor(self.theta, device=keys.device) ** exponents # d//2
+        angles = angle_generators[None, :] * torch.arange(keys.shape[1], device=keys.device)[:, None]
+        cos = torch.cos(angles)
+        sin = torch.sin(angles)
+        rotations = torch.stack([torch.stack([cos, -sin], dim=-1), torch.stack([sin, cos], dim=-1)], dim=-2).unsqueeze(0).unsqueeze(2) #1, N_padded, 1, d//2, 2, 2
+
+        keys = torch.matmul(rotations, keys.unsqueeze(-1)).squeeze(-1)
+        queries = torch.matmul(rotations, queries.unsqueeze(-1)).squeeze(-1)
+
+        keys = keys.reshape(*keys.shape[:-2], self.kq_dim)
+        queries = queries.reshape(*queries.shape[:-2], self.kq_dim)
+
+        return keys, queries
+
+class SelfAttention(torch.nn.Module):
+    def __init__(self, embedding_dim=32, num_heads=2):
+        super(SelfAttention, self).__init__()
+        self.embedding_dim = embedding_dim
+        self.num_heads = num_heads
+        self.keys = MultiHeadLinear(self.num_heads, self.embedding_dim, self.embedding_dim)
+        self.queries = MultiHeadLinear(self.num_heads, self.embedding_dim, self.embedding_dim)
+        self.values = MultiHeadLinear(self.num_heads, self.embedding_dim, self.embedding_dim)
+        self.pos_enc = RoPE( kq_dim = self.embedding_dim )
+        self.linear = torch.nn.Linear(num_heads * embedding_dim, embedding_dim)
+
+
+    def forward(self, sequences, mask):
+
+        B, N_padded, _ = sequences.shape
+        sequences = sequences[:,:,None,:].expand(-1, -1, self.num_heads, -1)
+        keys = self.keys(sequences)
+        queries = self.queries(sequences)
+        values = self.values(sequences)
+        keys = keys.permute(0,2,1,3)
+        queries = queries.permute(0,2,1,3)
+        values = values.permute(0,2,1,3)
+
+        keys, queries = self.pos_enc(keys, queries) # B, H, N_padded, kq_dim
+
+        scale = self.embedding_dim ** -0.5
+        attention = torch.matmul(queries, keys.transpose(-1, -2)) * scale   # B,H,N,N
+        attention = attention.masked_fill(~(mask[:, None, :, None] & mask[:, None, None, :]), torch.finfo(attention.dtype).min)
+
+        value_weights = F.softmax(attention, dim=-1)
+
+        passed_values = torch.matmul(value_weights, values)
+
+        values_concat = passed_values.permute(0,2,1,3).reshape(B, N_padded, self.embedding_dim * self.num_heads)
+
+        return self.linear(F.relu(values_concat))
+
+
+class TransformerBlock(torch.nn.Module):
+    def __init__(self, embedding_dim=32, num_heads=2):
+        super(TransformerBlock, self).__init__()
+        self.embedding_dim = embedding_dim
+        self.num_heads = num_heads
+        self.attention = SelfAttention(embedding_dim=self.embedding_dim, num_heads=self.num_heads)
+        self.mlp = torch.nn.Linear(embedding_dim, embedding_dim)
+        self.ln1 = torch.nn.modules.normalization.LayerNorm((self.embedding_dim,))
+        self.ln2 = torch.nn.modules.normalization.LayerNorm((self.embedding_dim,))
+
+
+    def forward(self, x, mask):
+        x = x + self.attention(self.ln1(x), mask)
+        x = x + self.mlp(F.relu(self.ln2(x)))
+        return x
 
 
 class EdgeToNodeAgg(MessagePassing):
@@ -407,16 +488,14 @@ class TimeSheafMessagePassing(MessagePassing):
         self.num_channels = self.hidden_dim // self.stalk_dim
 
         if not self.ablate_sheaves:
-            self.sheaf_learner =  
+            
+            self.sheaf_learner = SheafLearner(self.hidden_dim, self.stalk_dim)
 
         self.mlp = nn.Sequential(nn.Linear(self.hidden_dim, self.hidden_dim), nn.ReLU(), nn.Linear(self.hidden_dim,self.hidden_dim))
 
 
 
-    def forward(self, x, pos, edge_index):
-        # need to calc some edge features here, since we don't know the edges yet at
-        edge_attr = torch.cat([in_frame_atoms, edge_attr[:,None,:].expand(-1,x.shape[1], -1), pairwise_matrices], dim=2)
-
+    def forward(self, x, edge_index):
         # calculate restriction maps
         _, reverse_edge_indices = sort_edge_index(torch.roll(edge_index,1,0), torch.arange(edge_index.shape[1], device=x.device, dtype=torch.int64))
 
@@ -511,6 +590,10 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
                 self.use_masking = config.use_masking
 
         self.init_dynamics_embedding = InitDynamicsEmbedding(15, 13, self.hidden_dim, self.stalk_dim, self.atoms, self.atom_indices, frame_origin=self.frame_origin, ablate_sheaves=self.ablate_sheaves, ablate_edge_features=self.ablate_edge_features)
+        self.temp_1 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
+
+        self.temp_message_passing = TimeSheafMessagePassing(self.node_dim, self.edge_dim, self.hidden_dim, self.stalk_dim, ablate_sheaves=self.ablate_sheaves, restriction_map_type="arbitrary")
+        self.temp_2 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
 
         self.san = SheafResidualSAN(self.num_blocks, self.hidden_dim, self.stalk_dim, self.num_heads, dropout = self.gat_dropout, ablate_sheaves=self.ablate_sheaves, restriction_map_type=self.restriction_map_type, use_attention=self.use_attention)
 
@@ -523,11 +606,21 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
             nn.Linear(self.hidden_dim, self.num_classes)
         )
 
-    def forward(self, data, return_sheaf=False):
+    def forward(self, data, return_sheaf=False, mask=None):
+        """
+        mask must be left padded!!!!!!!!!
 
+        """
         data.x = self.init_dynamics_embedding(data.x, data.pos, data.frame_maps, data.edge_index, data.edge_attr)
 
+        data.x = self.temp_1(data.x, mask if mask is not None else torch.ones(size=data.x.shape[:2],dtype=torch.bool, device=data.x.device)) 
         # run sheaf attention
+        data.x = self.temp_message_passing(data.x, data.edge_index)
+
+        data.x = self.temp_2(data.x, mask if mask is not None else torch.ones(size=data.x.shape[:2], dtype=torch.bool, device=data.x.device)) 
+
+        data.x = data.x[:,-1,:] # project out last dim
+
         if return_sheaf:
             data, first_sheaf, last_sheaf = self.san(data, return_sheaf=return_sheaf)
         else:
