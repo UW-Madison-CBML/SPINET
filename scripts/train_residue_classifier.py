@@ -61,7 +61,7 @@ class ProteinSampler(BatchSampler):
                         batch.append(self.index[ds_index_idx])
                         batch_num_nodes += num_res
                         ds_index_idx += 1
-                    else: 
+                    else:
                         break
                 if len(batch) > 0:
                     self.batches.append(batch)
@@ -76,8 +76,8 @@ class ProteinSampler(BatchSampler):
 
 
 def load_df_from_pdbs(local_path, file_name_format="p_c-t"):
-    files = [path for path in os.listdir() if path.endswith(".pdb")] 
-    
+    files = [path for path in os.listdir() if path.endswith(".pdb")]
+
 def run_val(run, model, loader, dataset, epoch, device, crit, esmfold_tokenizer, esmfold_model, val_name="val", num_classes = len(ResidueClassifierDataset.AMINO_ACIDS), cm_title="Amino Acid Confusion Matrix", test_val=False):
     model.eval()
 
@@ -133,7 +133,7 @@ def run_val(run, model, loader, dataset, epoch, device, crit, esmfold_tokenizer,
 
             lengths = torch.tensor([traj_tensor.shape[0] for traj_tensor in traj_tensors])  # (B,) residue count R_i per protein
             print(lengths)
-            pad_size = lengths.max().item() 
+            pad_size = lengths.max().item()
 
             padded_tensors = [F.pad(traj_tensor, (0,0, 0,0, 0,0, 0,pad_size-traj_tensor.shape[0]), mode="constant", value=0.0) for traj_tensor in traj_tensors]
 
@@ -145,7 +145,7 @@ def run_val(run, model, loader, dataset, epoch, device, crit, esmfold_tokenizer,
 
             out_batch = out_batch.cpu()
             batch = batch.cpu()
-            preds = logits.argmax(dim=-1).cpu() 
+            preds = logits.argmax(dim=-1).cpu()
             targets_cpu = targets.cpu()
 
 
@@ -154,21 +154,21 @@ def run_val(run, model, loader, dataset, epoch, device, crit, esmfold_tokenizer,
                 pred_mask = ~gt_prot.node_mask.bool()
 
                 log = pred_prot.x[pred_mask]
-                targ = gt_prot.y[pred_mask]     
-                loss = crit(log, targ)      
+                targ = gt_prot.y[pred_mask]
+                loss = crit(log, targ)
                 losses.append(loss.item())
 
                 acc_top_1.append(top_k_acc(log, targ, 1))
                 acc_top_5.append(top_k_acc(log, targ, 5))
                 acc_top_10.append(top_k_acc(log, targ,10))
 
-            batch_conf_mat = get_confusion_matrix(targets_cpu, preds, num_classes)  
+            batch_conf_mat = get_confusion_matrix(targets_cpu, preds, num_classes)
             global_confusion_mat += batch_conf_mat
 
-            diag = batch_conf_mat.diag()                                    
-            recall = torch.nan_to_num(diag / batch_conf_mat.sum(dim=1), 0.0)      
-            precision = torch.nan_to_num(diag / batch_conf_mat.sum(dim=0), 0.0)   
-            f1 = torch.nan_to_num(2 * (precision * recall) / (precision + recall), 0.0)  
+            diag = batch_conf_mat.diag()
+            recall = torch.nan_to_num(diag / batch_conf_mat.sum(dim=1), 0.0)
+            precision = torch.nan_to_num(diag / batch_conf_mat.sum(dim=0), 0.0)
+            f1 = torch.nan_to_num(2 * (precision * recall) / (precision + recall), 0.0)
 
 
             for k, amino_acid in enumerate(ResidueClassifierDataset.AMINO_ACIDS):
@@ -213,7 +213,7 @@ def run_val(run, model, loader, dataset, epoch, device, crit, esmfold_tokenizer,
     prf_dict[f"{val_name}_top5_acc_std"] = (a5s := acc_top_5.std().item())
     prf_dict[f"{val_name}_top10_acc_std"] = (a10s := acc_top_10.std().item())
 
-    print(f"{sum(p.numel() for p in model.parameters() if p.requires_grad)} & ${a1m:.3f} \\pm {a1s:.3f}$ & ${a5m:.3f} \\pm {a5s:.3f}$ & ${a10m:.3f} \\pm {a10s:.3f}$ & ${pm:.3f} \\pm {ps:.3f}$") # & ${rmsdM: .3f} \\pm {rmsdS: .3f}$") 
+    print(f"{sum(p.numel() for p in model.parameters() if p.requires_grad)} & ${a1m:.3f} \\pm {a1s:.3f}$ & ${a5m:.3f} \\pm {a5s:.3f}$ & ${a10m:.3f} \\pm {a10s:.3f}$ & ${pm:.3f} \\pm {ps:.3f}$") # & ${rmsdM: .3f} \\pm {rmsdS: .3f}$")
 
     fig, ax = plt.subplots(figsize=(12, 12))
     disp = ConfusionMatrixDisplay(
@@ -262,8 +262,8 @@ def interpret_sheaves(loader, model, run, device, rng, h5_filename):
 
     df = pd.DataFrame({"domain":traj_ids,"spectral_gap":spectral_gaps})
     df.to_csv("spectral_gaps.csv")
-           
-         
+
+
 
 # TODO fix the train val test split
 # move validation code to it's own function
@@ -274,8 +274,8 @@ def train_residue_classifier(args_dict):
     val_ratio = 0.15
     test_ratio = 0.15
     num_nodes = 3000 # GRU's can't do more than a batch of 2**16
-    hidden_dim = 128
-    stalk_dim = 16
+    hidden_dim = 64
+    stalk_dim = 8
     num_blocks = 6
     masking_ratio = 1.0
     use_masking = masking_ratio < 1.0
@@ -305,8 +305,8 @@ def train_residue_classifier(args_dict):
 
     ds_name = args_dict["ds_name"]
     other_model = args_dict["other_model"]
-    
-    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8" 
+
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
     # login on HF
     login(token=os.environ["HF_TOKEN"])
@@ -396,7 +396,7 @@ def train_residue_classifier(args_dict):
     train_loader = DataLoader(train_dataset, batch_sampler = ProteinSampler(train_dataset, num_nodes, rng=torch_rng), generator=torch_rng, num_workers=16, persistent_workers=True, worker_init_fn=ResidueClassifierDataset.worker_init_fn, collate_fn=lambda batch:train_dataset.graph_collate(batch), pin_memory=True)
     val_loader = DataLoader(val_dataset, batch_sampler=ProteinSampler(val_dataset, num_nodes), num_workers=16, collate_fn=lambda batch:val_dataset.graph_collate(batch), pin_memory=True)
     test_loader = DataLoader(test_dataset, batch_sampler=ProteinSampler(test_dataset, num_nodes), num_workers=16, collate_fn=lambda batch:val_dataset.graph_collate(batch), pin_memory=True)
-    
+
     print(f"train expected groups: {len(train_dataset.groups)}")
     print(f"train actual groups: {len(set([train_dataset.index[idx][0] for batch in train_loader.batch_sampler.batches for idx in batch]))}")
 
@@ -431,7 +431,7 @@ def train_residue_classifier(args_dict):
         #node_slice=(node_slice_dict[other_model[7:]] if len(other_model) >= 8 else None)
         #model = torch.jit.trace(model, Data(x = torch.rand(100, 128, 15, generator=torch_rng), edge_index = torch.randint(100, (2,200), generator=torch_rng), edge_attr=torch.randint(2, (200, 1), generator=torch_rng).to(float), y=torch.randint(20, (100,), generator=torch_rng), pos= torch.rand(100, 128, 4, 3, generator=torch_rng), frame_maps=torch.rand(100, 128, 3, 3, generator=torch_rng), node_mask= torch.zeros(100), lengths= torch.tensor([128])))
 
-    elif other_model == "node_only_all": 
+    elif other_model == "node_only_all":
         model = NodeOnlyMLP(
              input_dim=15,
              hidden_dim=hidden_dim,
@@ -439,7 +439,7 @@ def train_residue_classifier(args_dict):
              dropout=0.2,
              input_slice=slice(0,15)
          ).to(DEVICE)
-    elif other_model == "node_only_dihedrals": 
+    elif other_model == "node_only_dihedrals":
         model = NodeOnlyMLP(
              input_dim=6,
              hidden_dim=hidden_dim,
@@ -447,7 +447,7 @@ def train_residue_classifier(args_dict):
              dropout=0.2,
              input_slice=slice(9,15)
          ).to(DEVICE)
-    elif other_model == "node_only_positions": 
+    elif other_model == "node_only_positions":
         model = NodeOnlyMLP(
              input_dim=9,
              hidden_dim=hidden_dim,
@@ -473,7 +473,7 @@ def train_residue_classifier(args_dict):
     os.makedirs(local_dir, exist_ok=True)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-    crit = torch.nn.CrossEntropyLoss() 
+    crit = torch.nn.CrossEntropyLoss()
     if use_scheduler:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, len(train_loader))
 
@@ -505,7 +505,7 @@ def train_residue_classifier(args_dict):
 
                 times2.append(time.perf_counter())
                 optimizer.zero_grad()
-                
+
                 out_batch = model(batch)
 
                 if use_profiler:
@@ -528,16 +528,16 @@ def train_residue_classifier(args_dict):
                     scheduler.step()
                 if use_profiler:
                     prof.step()
-        
+
         if use_profiler:
             print(
                 prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=-1)
-            )  
+            )
         times1 = torch.tensor(times2) - torch.tensor(times1)
         times2 = torch.tensor(times3) - torch.tensor(times2)
         times3 = torch.tensor(times4) - torch.tensor(times3)
         batch_cycle_times = times1.diff()
-        run.log({"to_gpu_time":times1.mean().item(), "forward_pass_time":times2.mean().item(), "backpass_time":times3.mean().item(), "cycle_time":batch_cycle_times.mean().item()}) 
+        run.log({"to_gpu_time":times1.mean().item(), "forward_pass_time":times2.mean().item(), "backpass_time":times3.mean().item(), "cycle_time":batch_cycle_times.mean().item()})
         # push to hub
 
         #model.save_pretrained(local_dir, safe_serialization=False) # TODO fix this is bugged
@@ -558,7 +558,7 @@ def train_residue_classifier(args_dict):
             )
         except Exception as e:
             print("skipping push to hub:", e)
-        
+
         # Validation Check
         run_val(run, model, val_loader, val_dataset, epoch, DEVICE, crit, esmfold_tokenizer, esmfold_model, val_name="val", test_val=test_val)
 
@@ -569,14 +569,14 @@ def train_residue_classifier(args_dict):
     if not ablate_sheaves and other_model=="spinet":
         interpret_sheaves(single_graph_test_loader, model, run, DEVICE, torch_rng, "atlas_laplacians.h5" if ds_name == "atlas" else "mdcath_laplacians.h5")
 
-    
+
     run.finish()
 
 if __name__ == "__main__":
-    import argparse 
+    import argparse
     parser = argparse.ArgumentParser(
         prog='Train sheaf protein node residue classifier',
-        description='Trains sheaf node classifier to predict nodes') 
+        description='Trains sheaf node classifier to predict nodes')
     parser.add_argument('--run-name', type=str, default="default_repo")
     parser.add_argument('--ablate-sheaves', action="store_true")
     parser.add_argument('--ablate-edge-features', action="store_true")
@@ -595,3 +595,5 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     train_residue_classifier(vars(args))
+
+
