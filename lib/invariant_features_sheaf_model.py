@@ -13,6 +13,21 @@ from torch.nn.utils.parametrizations import orthogonal
 from huggingface_hub import PyTorchModelHubMixin
 from torch.utils.checkpoint import checkpoint
 
+class MultiHeadLinear(torch.nn.Module):
+    def __init__(self, num_heads, in_size, out_size):
+        super().__init__()
+
+        self.W = torch.nn.Parameter(torch.empty(num_heads, out_size, in_size))
+        torch.nn.init.xavier_uniform_(self.W)
+        self.b = torch.nn.Parameter(torch.empty(num_heads, out_size))
+        torch.nn.init.xavier_uniform_(self.b)
+    def forward(self, x):
+        # x.shape = B_1, ..., B_n, H, in_size
+        Wx = torch.matmul(self.W, x.unsqueeze(-1)).squeeze(-1) #
+        Wx_plus_b = Wx + self.b # will broadcast
+
+        return Wx_plus_b
+
 #-------------------------------------------------------
 # sheaf learners
 
@@ -476,20 +491,17 @@ class InitDynamicsEmbedding(MessagePassing):
 
 
 class TimeSheafMessagePassing(MessagePassing):
-    def __init__(self, node_dim, edge_dim, hidden_dim, stalk_dim, ablate_sheaves=False, restriction_map_type="arbitrary"):
+    def __init__(self, hidden_dim, stalk_dim, ablate_sheaves=False, restriction_map_type="arbitrary"):
         super().__init__(aggr='sum', node_dim=0)
-        self.input_dim = node_dim
-        self.edge_dim = edge_dim
         self.ablate_sheaves = ablate_sheaves
         # test performance without explicitly encoding dist between residues, etc.
-        self.ablate_edge_features = ablate_edge_features
+
         self.stalk_dim = stalk_dim
         self.hidden_dim = hidden_dim
         self.num_channels = self.hidden_dim // self.stalk_dim
 
         if not self.ablate_sheaves:
-            
-            self.sheaf_learner = SheafLearner(self.hidden_dim, self.stalk_dim)
+            self.sheaf_learner = nn.Sequential(nn.Linear(2*self.hidden_dim, 2*self.hidden_dim), nn.ReLU(), nn.Linear(2*self.hidden_dim, self.stalk_dim**2))
 
         self.mlp = nn.Sequential(nn.Linear(self.hidden_dim, self.hidden_dim), nn.ReLU(), nn.Linear(self.hidden_dim,self.hidden_dim))
 
@@ -500,7 +512,7 @@ class TimeSheafMessagePassing(MessagePassing):
         _, reverse_edge_indices = sort_edge_index(torch.roll(edge_index,1,0), torch.arange(edge_index.shape[1], device=x.device, dtype=torch.int64))
 
         if not self.ablate_sheaves:
-            maps = self.sheaf_learner(x, edge_index)
+            maps = self.sheaf_learner(torch.cat([x[edge_index[0]], x[edge_index[1]]], dim = -1)).reshape(edge_index.shape[1], x.shape[1], self.stalk_dim, self.stalk_dim) # edge_attr
         else:
             maps = torch.eye(self.stalk_dim, device=x.device)[None, None, :, :].expand(edge_index.shape[0], x.shape[1], -1, -1)
 
@@ -524,7 +536,7 @@ class TimeSheafMessagePassing(MessagePassing):
             edge_value = (j_to_edge - i_to_edge)
             transported = torch.matmul(maps.mT, edge_value).mT # last mT so that it's c,d not d,c
         else:
-            transported = x_j 
+            transported = x_j
 
         return transported
 
@@ -592,7 +604,7 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
         self.init_dynamics_embedding = InitDynamicsEmbedding(15, 13, self.hidden_dim, self.stalk_dim, self.atoms, self.atom_indices, frame_origin=self.frame_origin, ablate_sheaves=self.ablate_sheaves, ablate_edge_features=self.ablate_edge_features)
         self.temp_1 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
 
-        self.temp_message_passing = TimeSheafMessagePassing(self.node_dim, self.edge_dim, self.hidden_dim, self.stalk_dim, ablate_sheaves=self.ablate_sheaves, restriction_map_type="arbitrary")
+        self.temp_message_passing = TimeSheafMessagePassing(self.hidden_dim, self.stalk_dim, ablate_sheaves=self.ablate_sheaves, restriction_map_type="arbitrary")
         self.temp_2 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
 
         self.san = SheafResidualSAN(self.num_blocks, self.hidden_dim, self.stalk_dim, self.num_heads, dropout = self.gat_dropout, ablate_sheaves=self.ablate_sheaves, restriction_map_type=self.restriction_map_type, use_attention=self.use_attention)
@@ -613,11 +625,11 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
         """
         data.x = self.init_dynamics_embedding(data.x, data.pos, data.frame_maps, data.edge_index, data.edge_attr)
 
-        data.x = self.temp_1(data.x, mask if mask is not None else torch.ones(size=data.x.shape[:2],dtype=torch.bool, device=data.x.device)) 
+        data.x = self.temp_1(data.x, mask if mask is not None else torch.ones(size=data.x.shape[:2],dtype=torch.bool, device=data.x.device))
         # run sheaf attention
         data.x = self.temp_message_passing(data.x, data.edge_index)
 
-        data.x = self.temp_2(data.x, mask if mask is not None else torch.ones(size=data.x.shape[:2], dtype=torch.bool, device=data.x.device)) 
+        data.x = self.temp_2(data.x, mask if mask is not None else torch.ones(size=data.x.shape[:2], dtype=torch.bool, device=data.x.device))
 
         data.x = data.x[:,-1,:] # project out last dim
 
