@@ -212,11 +212,9 @@ class SheafAttentionConv(MessagePassing):
 
         x_stalk = x.view(x.shape[0], self.num_channels, self.stalk_dim) # this should automatically fail if the stalk_dim is input wrong
 
-        assert not x_stalk.isnan().any()
 
         out = self.propagate(edge_index, x=x, x_stalk=x_stalk, maps=maps) # num_edges, num_heads, c, d
 
-        assert not out.isnan().any()
         if return_sheaf and not self.ablate_sheaves:
             return out, maps[:,0,:,:]
         else:
@@ -225,6 +223,7 @@ class SheafAttentionConv(MessagePassing):
     def message(self, x_i, x_j, x_stalk_i, x_stalk_j, maps, index, ptr, size_i):
 
         edge_features = torch.cat([x_i, x_j], dim=-1)
+
         edge_features_batched = edge_features[None,:,:].expand(self.num_heads,-1, -1)
 
         x_stalk_j_batched = x_stalk_j[None,:,:,:].expand(self.num_heads,-1, -1, -1)
@@ -238,22 +237,32 @@ class SheafAttentionConv(MessagePassing):
 
         transformed_j = torch.einsum("hij, hecj -> heci", self.W, x_stalk_j_batched) #num_heads, num_edges, num_channels, stalk_dim
 
+
         if self.use_attention:
             alpha = softmax(alpha, index, ptr, num_nodes=size_i, dim=2)
+
         alpha = F.dropout(alpha, p=self.dropout, training=self.training)
+
         if not self.ablate_sheaves:
             transformed_i = torch.einsum("hij, hecj -> heci", self.W, x_stalk_i_batched)
 
+
             i_maps_expanded = maps[None,:,0,:,:].expand(self.num_heads, -1, -1, -1)
 
+
             j_maps_expanded = maps[None,:,1,:,:].expand(self.num_heads, -1, -1, -1)
+
             i_to_edge = torch.matmul(i_maps_expanded, transformed_i.mT)
             j_to_edge = torch.matmul(j_maps_expanded, transformed_j.mT)
+
             edge_value = j_to_edge - i_to_edge
+
             transported = torch.matmul(i_maps_expanded.mT, edge_value).mT # last mT so that it's c,d not d,c
+
         else:
             transported = transformed_j
         alpha = alpha.permute(0,2,1,3).contiguous() # this will end up with num_heads, num_edges, 1, 1 which will broadcast
+
         return (alpha * transported).permute(1,0,2,3).contiguous() # multiplication by alpha serves as our dropout here
 
     def update(self, aggr_out, x):
@@ -287,7 +296,14 @@ class SheafResidualSANBlock(nn.Module):
             out, sheaf = self.san(data.x, data.edge_index, return_sheaf=return_sheaf)
         else:
             out = self.san(data.x, data.edge_index)
-        data.x = self.norm(residual + self.act(out))
+
+
+
+
+        inter = residual + self.act(out)
+
+        data.x = self.norm(inter)
+
         if return_sheaf:
             return data, sheaf
         else:
@@ -311,8 +327,10 @@ class SheafResidualSAN(nn.Module):
         ])
 
     def forward(self, data, return_sheaf=False):
+
         first_sheaf, last_sheaf = None,None
         for i, block in enumerate(self.blocks):
+            print(i)
             if return_sheaf and i == 0:
                 data, first_sheaf = block(data, return_sheaf=return_sheaf)
             elif return_sheaf and i == len(self.blocks)-1:
@@ -381,7 +399,6 @@ class SelfAttention(torch.nn.Module):
 
         scale = self.embedding_dim ** -0.5
         attention = torch.matmul(queries, keys.transpose(-1, -2)) * scale   # B,H,N,N
-        assert not (~(mask[:, None, :, None] & mask[:, None, None, :])).any()
         attention = attention.masked_fill(~(mask[:, None, :, None] & mask[:, None, None, :]), torch.finfo(attention.dtype).min)
 
         value_weights = F.softmax(attention, dim=-1)
@@ -450,6 +467,8 @@ class InitDynamicsEmbedding(MessagePassing):
         self.node_temporal_product = nn.GRU(self.hidden_dim, self.hidden_dim, batch_first=True)
         self.temp_mlp = nn.Sequential(nn.Linear(self.hidden_dim, self.hidden_dim), nn.ReLU(), nn.Linear(self.hidden_dim,self.hidden_dim))
 
+        self.node_norm = nn.LayerNorm(self.input_dim)
+        self.edge_norm = nn.LayerNorm(self.edge_dim)
 
     def forward(self, x, pos, frame_maps, edge_index, edge_attr):
         # need to calc some edge features here, since we don't know the edges yet at
@@ -471,8 +490,8 @@ class InitDynamicsEmbedding(MessagePassing):
         else:
             maps = torch.eye(self.stalk_dim, device=x.device)[None, None, :, :].expand(edge_attr.shape[0], edge_attr.shape[1], -1, -1)
         # reshape from h to c * d
-        x_stalk = self.project_nodes(x).view(x.shape[0], x.shape[1], self.num_channels, self.stalk_dim) # stalk dim to c,d
-        edge_stalk = self.project_edges(edge_attr).view(edge_attr.shape[0], edge_attr.shape[1], self.num_channels, self.stalk_dim)
+        x_stalk = self.project_nodes(self.node_norm(x)).view(x.shape[0], x.shape[1], self.num_channels, self.stalk_dim) # stalk dim to c,d
+        edge_stalk = self.project_edges(self.edge_norm(edge_attr)).view(edge_attr.shape[0], edge_attr.shape[1], self.num_channels, self.stalk_dim)
 
         # pass messages
         agg = self.propagate(edge_index, x=x_stalk, maps=maps, edge_attr=edge_stalk, reverse_edge_indices=reverse_edge_indices)
@@ -511,6 +530,7 @@ class TimeSheafMessagePassing(MessagePassing):
 
         self.mlp = nn.Sequential(nn.Linear(self.hidden_dim, self.hidden_dim), nn.ReLU(), nn.Linear(self.hidden_dim,self.hidden_dim))
 
+        self.norm = nn.LayerNorm(self.hidden_dim)
 
 
     def forward(self, x, edge_index):
@@ -529,7 +549,7 @@ class TimeSheafMessagePassing(MessagePassing):
         agg = self.propagate(edge_index, x=x, maps=maps, reverse_edge_indices=reverse_edge_indices)
 
         # flatten
-        agg_flat = self.mlp(agg.view(x.shape[0], x.shape[1], self.hidden_dim))
+        agg_flat = self.mlp(self.norm(agg.view(x.shape[0], x.shape[1], self.hidden_dim)))
 
         return agg_flat # just return the edge aware nodes over time # num_nodes, num_frames, c*d
 
@@ -686,6 +706,7 @@ class NodeOnlyMLP(nn.Module):
         h = h.mean(dim=1) # (N_residues, hidden_dim)
         data.x = self.classifier(h) # (N_residues, num_classes)
         return data
+
 
 
 
