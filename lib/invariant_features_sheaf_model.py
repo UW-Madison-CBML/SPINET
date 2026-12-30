@@ -212,11 +212,16 @@ class SheafAttentionConv(MessagePassing):
 
         x_stalk = x.view(x.shape[0], self.num_channels, self.stalk_dim) # this should automatically fail if the stalk_dim is input wrong
 
+        assert not x_stalk.isnan().any()
+
         out = self.propagate(edge_index, x=x, x_stalk=x_stalk, maps=maps) # num_edges, num_heads, c, d
+
+        assert not out.isnan().any()
         if return_sheaf and not self.ablate_sheaves:
             return out, maps[:,0,:,:]
         else:
             return out
+
     def message(self, x_i, x_j, x_stalk_i, x_stalk_j, maps, index, ptr, size_i):
 
         edge_features = torch.cat([x_i, x_j], dim=-1)
@@ -376,6 +381,7 @@ class SelfAttention(torch.nn.Module):
 
         scale = self.embedding_dim ** -0.5
         attention = torch.matmul(queries, keys.transpose(-1, -2)) * scale   # B,H,N,N
+        assert not (~(mask[:, None, :, None] & mask[:, None, None, :])).any()
         attention = attention.masked_fill(~(mask[:, None, :, None] & mask[:, None, None, :]), torch.finfo(attention.dtype).min)
 
         value_weights = F.softmax(attention, dim=-1)
