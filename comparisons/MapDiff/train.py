@@ -143,9 +143,12 @@ def main(cfg: DictConfig):
             traj_h5 = cfg.dataset.get('traj_h5') or dataset_splits.default_h5(ds_name)
             max_length = cfg.dataset.max_length
             train_dataset = OnlineTrajFrames(traj_h5, train_ids, ds_name, max_length=max_length)
+            # Validation is subsampled (it only ranks checkpoints); test keeps every window,
+            # because that is the number we report.
             val_dataset = OnlineTrajEnsembles(
                 OnlineTrajFrames(traj_h5, val_ids, ds_name, max_length=max_length,
-                                 fallback=False, windows=True), chunk_size, loader_workers)
+                                 fallback=False, windows=True), chunk_size, loader_workers,
+                windows_per_protein=cfg.dataset.get('val_windows_per_protein'))
             test_dataset = OnlineTrajEnsembles(
                 OnlineTrajFrames(traj_h5, test_ids, ds_name, max_length=max_length,
                                  fallback=False, windows=True), chunk_size, loader_workers)
@@ -281,7 +284,8 @@ def main(cfg: DictConfig):
         save_and_sample_every=cfg.train.save_and_sample_every,
         ddim_steps=cfg.diffusion.ddim_steps, sample_method=cfg.diffusion.sample_method,
         ensemble_num=cfg.diffusion.ensemble_num,
-        early_stopping_patience=cfg.train.get('early_stopping_patience'),
+        val_ensemble_num=cfg.train.get('val_ensemble_num'),
+        early_stopping_patience_vals=cfg.train.get('early_stopping_patience_vals'),
         early_stopping_min_delta=cfg.train.get('early_stopping_min_delta', 0.0),
     )
 

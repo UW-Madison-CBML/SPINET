@@ -23,10 +23,19 @@ DS_H5   = $(ResearchDrive)/mdcath_spinet_320_0_v2.h5
 DS_CSV  = $(ResearchDrive)/mdcath_320_0_topo_split.csv
 
 
+# FRAME_SELECTION now only LABELS this job's logs / weights directory. The pool is the
+# whole 128-frame window (dataset_splits.WINDOW_LEN) and the featuriser draws its k
+# conformers from it by TM dissimilarity, so train.py no longer takes --pool-size or
+# --frame-selection; passing them made argparse kill the job before it started.
 if ! defined FRAME_SELECTION
   FRAME_SELECTION = fps
 endif
-shell = ./train.sh --from-scratch --ds-name $(DS_NAME) --k 20 --pool-size 64 --frame-selection $(FRAME_SELECTION) --batch-size 1 --epochs 200
+# --max-hours 160: GPUJobLength "long" caps the job at 7 days and train.py has no resume
+# path (it would restart at epoch 0 and ignore the spooled weights/), so stop with ~8 h to
+# spare -- the budget is counted from process start and the test split is still scored after.
+# --num-workers 8 matches request_cpus: at --batch-size 1 the featuriser's per-sample
+# k-of-window draw, not the GPU, is what paces an epoch.
+shell = ./train.sh --from-scratch --ds-name $(DS_NAME) --k 20 --batch-size 1 --epochs 200 --num-workers 8 --max-hours 160
 
 environment = "DS_H5_FILE=$Fnx(DS_H5) DS_CSV_FILE=$Fnx(DS_CSV)"
 
@@ -42,7 +51,7 @@ transfer_output_files = weights, logs
 transfer_output_remaps = "weights = weights_$(DS_TAG)_$(FRAME_SELECTION)_$(Cluster)_$(Process)"
 Requirements            = (Target.HasCHTCStaging == true) && (TARGET.GPUs_DeviceName == "NVIDIA H200" || TARGET.GPUs_DeviceName == "NVIDIA H200 NVL")
 
-transfer_input_files = train.sh, train.py, DynamicMPNN.tar.gz, ../../lib/stats_utils.py, ../../lib/residue_classifier_dataset.py, ../../lib/dataset_splits.py, ../../../api_keys.txt, ../../scripts/load_dynamics.py, ../../lib/traj_frames.py, $(DS_H5), $(DS_CSV)
+transfer_input_files = train.sh, train.py, DynamicMPNN.tar.gz, ../../lib/stats_utils.py, ../../lib/residue_classifier_dataset.py, ../../lib/dataset_splits.py, ../../../api_keys.txt, ../../scripts/load_dynamics.py, ../../lib/traj_frames.py, ../../lib/relaxed_pdb.py, $(DS_H5), $(DS_CSV)
 
 request_cpus = 8
 request_memory = 128GB

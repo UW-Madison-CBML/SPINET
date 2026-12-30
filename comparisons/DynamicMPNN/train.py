@@ -357,11 +357,17 @@ def _featurise_seeded(featuriser, protein, pdb_code, seed):
         torch.set_rng_state(states[2])
 
 
-def _load_featurisable(pdb_codes, featuriser, processed_dir, desc, seed=None):
-    """Load each protein's raw conformer pool and keep the ones the featuriser accepts.
-    The featurised graph is thrown away, because it runs to tens of MB per protein.
+def _select_featurisable(pdb_codes, featuriser, processed_dir, desc, seed=None):
+    """Return the pdb codes whose raw conformer pool the featuriser accepts.
+
+    Neither the pool nor the featurised graph is retained: each window's `.pt` holds all
+    `WINDOW_LEN` frames as conformers, and a protein contributes one window per
+    `dataset_splits.WINDOW_STEP` frames, so keeping every pool resident ran the job out of
+    host memory on long (uncapped) mdCATH trajectories. The datasets below reload the pool
+    they need in `__getitem__` instead, which also keeps the DataLoader's forked workers
+    from each inheriting a copy.
     """
-    proteins, kept = [], []
+    kept = []
     for pdb_code in tqdm(pdb_codes, desc=desc):
         path = processed_dir / f"{pdb_code}.pt"
         if not path.exists():
@@ -372,9 +378,13 @@ def _load_featurisable(pdb_codes, featuriser, processed_dir, desc, seed=None):
         if featurised is None:
             logger.warning(f"Skipping {pdb_code}: featuriser rejected it.")
             continue
-        proteins.append(protein)
         kept.append(pdb_code)
-    return proteins, kept
+    return kept
+
+
+def _load_pool(processed_dir, pdb_code):
+    """Read one window's conformer pool off local scratch."""
+    return torch.load(processed_dir / f"{pdb_code}.pt", weights_only=False)
 
 
 class ResamplingDataset(torch.utils.data.Dataset):
@@ -386,18 +396,21 @@ class ResamplingDataset(torch.utils.data.Dataset):
 
     def __init__(self, pdb_codes, featuriser, processed_dir):
         self.featuriser = featuriser
-        self.proteins, self.pdb_codes = _load_featurisable(
-            pdb_codes, featuriser, processed_dir, "Loading train ensembles")
+        self.processed_dir = processed_dir
+        self.pdb_codes = _select_featurisable(
+            pdb_codes, featuriser, processed_dir, "Checking train ensembles")
 
     def __len__(self):
-        return len(self.proteins)
+        return len(self.pdb_codes)
 
     def __getitem__(self, idx):
+        pdb_code = self.pdb_codes[idx]
+        protein = _load_pool(self.processed_dir, pdb_code)
         for _ in range(self.MAX_REDRAWS):
-            featurised = self.featuriser(self.proteins[idx], pdb_code=self.pdb_codes[idx])
+            featurised = self.featuriser(protein, pdb_code=pdb_code)
             if featurised is not None:
                 return featurised
-        raise RuntimeError(f"{self.pdb_codes[idx]}: featuriser rejected {self.MAX_REDRAWS} "
+        raise RuntimeError(f"{pdb_code}: featuriser rejected {self.MAX_REDRAWS} "
                            f"draws in a row after accepting it up front")
 
 
@@ -409,15 +422,17 @@ class FixedDrawDataset(torch.utils.data.Dataset):
     def __init__(self, pdb_codes, featuriser, processed_dir, seed, desc):
         self.featuriser = featuriser
         self.seed = seed
-        self.proteins, self.pdb_codes = _load_featurisable(
+        self.processed_dir = processed_dir
+        self.pdb_codes = _select_featurisable(
             pdb_codes, featuriser, processed_dir, desc, seed=seed)
 
     def __len__(self):
-        return len(self.proteins)
+        return len(self.pdb_codes)
 
     def __getitem__(self, idx):
         pdb_code = self.pdb_codes[idx]
-        featurised = _featurise_seeded(self.featuriser, self.proteins[idx], pdb_code,
+        protein = _load_pool(self.processed_dir, pdb_code)
+        featurised = _featurise_seeded(self.featuriser, protein, pdb_code,
                                        _protein_seed(self.seed, pdb_code))
         if featurised is None:
             raise RuntimeError(f"{pdb_code}: featuriser rejected the same seeded draw it accepted up front")

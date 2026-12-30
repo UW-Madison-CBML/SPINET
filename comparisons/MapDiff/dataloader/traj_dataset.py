@@ -269,11 +269,37 @@ class OnlineTrajFrames(Dataset):
         return traj_frames.FramesPerProteinSampler(self.frame_counts, frames_per_protein, shuffle, seed)
 
 
+def _subsample_windows(windows, windows_per_protein=None):
+    """Keep at most `windows_per_protein` of each protein's windows, spread evenly along its
+    trajectory (a single window is taken from the middle, not the start, which is still
+    equilibrating).
+
+    `WINDOW_STEP` (32) is a quarter of `WINDOW_LEN` (128), so consecutive windows overlap by
+    75% and scoring all of them spends most of the time re-scoring frames. Validation only has
+    to rank checkpoints for model selection, so one window per protein is enough; `None` (the
+    default, and what the test split uses) keeps every window.
+    """
+    if not windows_per_protein or not windows:
+        return windows
+    by_protein = {}
+    for protein_id, window_key in windows:
+        by_protein.setdefault(protein_id, []).append(window_key)
+    kept = []
+    for protein_id, keys in by_protein.items():
+        n = min(windows_per_protein, len(keys))
+        if n == 1:
+            picks = [len(keys) // 2]
+        else:
+            picks = sorted({round(i * (len(keys) - 1) / (n - 1)) for i in range(n)})
+        kept.extend((protein_id, keys[i]) for i in picks)
+    return kept
+
+
 class OnlineTrajEnsembles:
     """An on-the-fly `TrajEnsembles` loader: it yields dicts like `EnsembleCollator`'s, but
     ``chunks`` is a generator, so read ``num_frames``, ``frame_keys`` and ``target`` only after it."""
 
-    def __init__(self, frames, chunk_size=8, num_workers=8):
+    def __init__(self, frames, chunk_size=8, num_workers=8, windows_per_protein=None):
         if frames.fallback:
             raise ValueError('build the evaluation OnlineTrajFrames with fallback=False')
         self.frames = frames
@@ -283,7 +309,9 @@ class OnlineTrajEnsembles:
         self.protein_ids = frames.protein_ids
         self.frame_counts = frames.frame_counts
         self.list_IDs = frames.list_IDs
-        self.windows = frames.windows
+        # `self.windows` drives both `_batches()` and `self.units`, so subsample it once, here,
+        # and the two stay in lockstep.
+        self.windows = _subsample_windows(frames.windows, windows_per_protein)
         if self.windows:
             n_chunks = -(-dataset_splits.WINDOW_LEN // self.chunk_size)
             self.units = [(protein_id, window_key, n_chunks)

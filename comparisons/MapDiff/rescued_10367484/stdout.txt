@@ -1,0 +1,507 @@
+All checks passed!
+>>> host:   cmikulski-10367484.0-bhaskargpu4000.chtc.wisc.edu
+>>> gpu:    GPU 0: NVIDIA H200 (UUID: GPU-2b3b464e-d09b-39af-baea-082ec2b3925f)
+>>> torch: 2.6.0+cu124 cuda available: True
+>>> extracting MapDiff.tar.gz
+>>> overlaying dataset support + wandb wiring onto pristine MapDiff/
+>>> running: python train.py dataset.process_root=./dataset/mdcath320_traj_process dataset.marginal_train_dir=./dataset/train_marginal_x_mdcath320_traj.pt wandb.run_name=MapDiff_mdcath320_traj dataset.all_frames=true dataset.frames_per_protein=4 dataset=mdcath wandb.use=True wandb.key_file=./wandb_api.txt experiment.name=mdcath_traj_mapdiff
+dataset:
+  name: MDCATH
+  train_dir: ${dataset.process_root}/train/
+  val_dir: ${dataset.process_root}/validation/
+  test_dir: ${dataset.process_root}/test/
+  index_csv: null
+  val_fold: 0
+  test_fold: 4
+  max_length: 1200
+  process_root: ./dataset/mdcath320_traj_process
+  marginal_train_dir: ./dataset/train_marginal_x_mdcath320_traj.pt
+  all_frames: true
+  frames_per_protein: 4
+  online_featurize: true
+  traj_h5: null
+  loader_workers: 16
+  eval_chunk_size: 8
+model:
+  name: egnn
+  input_feat_dim: 31
+  edge_attr_dim: 93
+  hidden_dim: 128
+  drop_out: 0.2
+  depth: 6
+  update_edge: true
+  update_coors: true
+  update_global: true
+  norm_coors: true
+  embedding: true
+  embedding_dim: 128
+  norm_feat: true
+  embed_ss: -3
+  ipa_drop_out: 0.2
+  ipa_pe_max_len: ${dataset.max_length}
+diffusion:
+  objective: pred_x0
+  timesteps: 500
+  ddim_steps: 100
+  noise_type: marginal
+  sample_method: ddim
+  ensemble_num: 50
+mask_prior:
+  min_mask_ratio: 0.4
+  dev_mask_ratio: 0.2
+mask_train:
+  lr: 0.0005
+  weight_decay: 0
+  scheduler: true
+  train_epochs: 200
+  batch_size: 8
+  clip_grad_norm: 5.0
+  save_epochs: 50
+  candi_rate: 0.6
+  mask_rate: 0.8
+  replace_rate: 0.1
+  keep_rate: 0.1
+train:
+  lr: 0.0005
+  weight_decay: 0
+  scheduler: true
+  train_epochs: 100
+  batch_size: 8
+  save_and_sample_every: 10
+  early_stopping_patience: 20
+  early_stopping_min_delta: 0.0
+wandb:
+  use: true
+  entity: jenslundsgaard7-uw-madison
+  project: SheafProtein
+  run_name: MapDiff_mdcath320_traj
+  key_file: ./wandb_api.txt
+experiment:
+  name: mdcath_traj_mapdiff
+compute:
+  device: cuda:0
+prior_model:
+  path: null
+
+Output directory: /var/lib/condor/execute/slot2/dir_574945/scratch/MapDiff/outputs/mdcath_traj_mapdiff_2026-12-26_18-33-46
+Training on cuda:0.
+mdcath_spinet_320_0_v2.h5: 3729 proteins, 1678080 frames (featurized on the fly)
+mdcath_spinet_320_0_v2.h5: 799 proteins, 357216 frames (featurized on the fly)
+mdcath_spinet_320_0_v2.h5: 799 proteins, 355264 frames (featurized on the fly)
+Saved amino-acid marginal over 3729 proteins (525229 residues) to ./dataset/train_marginal_x_mdcath320_traj.pt
+All-frames training: 3729 train proteins / 1678080 frames, 14916 drawn per epoch
+Train on MDCATH dataset with 1678080 training data, 8766 val data, 8705 test data
+Prior model parameters: 7494404
+Diffusion model parameters: 14667836
+>>> no resume checkpoint found in ['./outputs/checkpoint/resume.pt', '../outputs/checkpoint/resume.pt']; starting from scratch
+[Pretrain] Epoch 1: all_loss=2.6078 mask_loss=2.6100 replace_loss=2.6120 keep_loss=2.5873
+>>> checkpoint written (stage=prior prior_epoch=1 epoch=0 step=0)
+[Pretrain] Epoch 2: all_loss=2.3909 mask_loss=2.3967 replace_loss=2.4049 keep_loss=2.3345
+>>> checkpoint written (stage=prior prior_epoch=2 epoch=0 step=0)
+[Pretrain] Epoch 3: all_loss=2.3187 mask_loss=2.3320 replace_loss=2.3900 keep_loss=2.1512
+>>> checkpoint written (stage=prior prior_epoch=3 epoch=0 step=0)
+[Pretrain] Epoch 4: all_loss=2.2633 mask_loss=2.2883 replace_loss=2.4064 keep_loss=1.9397
+>>> checkpoint written (stage=prior prior_epoch=4 epoch=0 step=0)
+[Pretrain] Epoch 5: all_loss=2.2146 mask_loss=2.2523 replace_loss=2.4404 keep_loss=1.7169
+>>> checkpoint written (stage=prior prior_epoch=5 epoch=0 step=0)
+[Pretrain] Epoch 6: all_loss=2.1711 mask_loss=2.2259 replace_loss=2.5050 keep_loss=1.4425
+>>> checkpoint written (stage=prior prior_epoch=6 epoch=0 step=0)
+[Pretrain] Epoch 7: all_loss=2.1316 mask_loss=2.2052 replace_loss=2.5591 keep_loss=1.1725
+>>> checkpoint written (stage=prior prior_epoch=7 epoch=0 step=0)
+[Pretrain] Epoch 8: all_loss=2.0995 mask_loss=2.1859 replace_loss=2.5938 keep_loss=0.9815
+>>> checkpoint written (stage=prior prior_epoch=8 epoch=0 step=0)
+[Pretrain] Epoch 9: all_loss=2.0715 mask_loss=2.1683 replace_loss=2.6168 keep_loss=0.8267
+>>> checkpoint written (stage=prior prior_epoch=9 epoch=0 step=0)
+[Pretrain] Epoch 10: all_loss=2.0506 mask_loss=2.1548 replace_loss=2.6152 keep_loss=0.7311
+>>> checkpoint written (stage=prior prior_epoch=10 epoch=0 step=0)
+[Pretrain] Epoch 11: all_loss=2.0316 mask_loss=2.1394 replace_loss=2.6155 keep_loss=0.6673
+>>> checkpoint written (stage=prior prior_epoch=11 epoch=0 step=0)
+[Pretrain] Epoch 12: all_loss=2.0155 mask_loss=2.1252 replace_loss=2.6097 keep_loss=0.6269
+>>> checkpoint written (stage=prior prior_epoch=12 epoch=0 step=0)
+[Pretrain] Epoch 13: all_loss=2.0035 mask_loss=2.1171 replace_loss=2.6011 keep_loss=0.5825
+>>> checkpoint written (stage=prior prior_epoch=13 epoch=0 step=0)
+[Pretrain] Epoch 14: all_loss=1.9893 mask_loss=2.1052 replace_loss=2.5989 keep_loss=0.5399
+>>> checkpoint written (stage=prior prior_epoch=14 epoch=0 step=0)
+[Pretrain] Epoch 15: all_loss=1.9761 mask_loss=2.0925 replace_loss=2.5889 keep_loss=0.5195
+>>> checkpoint written (stage=prior prior_epoch=15 epoch=0 step=0)
+[Pretrain] Epoch 16: all_loss=1.9683 mask_loss=2.0847 replace_loss=2.5847 keep_loss=0.5084
+>>> checkpoint written (stage=prior prior_epoch=16 epoch=0 step=0)
+[Pretrain] Epoch 17: all_loss=1.9611 mask_loss=2.0787 replace_loss=2.5714 keep_loss=0.4981
+>>> checkpoint written (stage=prior prior_epoch=17 epoch=0 step=0)
+[Pretrain] Epoch 18: all_loss=1.9542 mask_loss=2.0717 replace_loss=2.5623 keep_loss=0.4943
+>>> checkpoint written (stage=prior prior_epoch=18 epoch=0 step=0)
+[Pretrain] Epoch 19: all_loss=1.9457 mask_loss=2.0622 replace_loss=2.5573 keep_loss=0.4901
+>>> checkpoint written (stage=prior prior_epoch=19 epoch=0 step=0)
+[Pretrain] Epoch 20: all_loss=1.9404 mask_loss=2.0567 replace_loss=2.5523 keep_loss=0.4861
+>>> checkpoint written (stage=prior prior_epoch=20 epoch=0 step=0)
+[Pretrain] Epoch 21: all_loss=1.9341 mask_loss=2.0509 replace_loss=2.5399 keep_loss=0.4812
+>>> checkpoint written (stage=prior prior_epoch=21 epoch=0 step=0)
+[Pretrain] Epoch 22: all_loss=1.9266 mask_loss=2.0422 replace_loss=2.5345 keep_loss=0.4806
+>>> checkpoint written (stage=prior prior_epoch=22 epoch=0 step=0)
+[Pretrain] Epoch 23: all_loss=1.9214 mask_loss=2.0369 replace_loss=2.5268 keep_loss=0.4789
+>>> checkpoint written (stage=prior prior_epoch=23 epoch=0 step=0)
+[Pretrain] Epoch 24: all_loss=1.9165 mask_loss=2.0322 replace_loss=2.5173 keep_loss=0.4769
+>>> checkpoint written (stage=prior prior_epoch=24 epoch=0 step=0)
+[Pretrain] Epoch 25: all_loss=1.9120 mask_loss=2.0287 replace_loss=2.5060 keep_loss=0.4712
+>>> checkpoint written (stage=prior prior_epoch=25 epoch=0 step=0)
+[Pretrain] Epoch 26: all_loss=1.9088 mask_loss=2.0252 replace_loss=2.5035 keep_loss=0.4699
+>>> checkpoint written (stage=prior prior_epoch=26 epoch=0 step=0)
+[Pretrain] Epoch 27: all_loss=1.9034 mask_loss=2.0196 replace_loss=2.4911 keep_loss=0.4718
+>>> checkpoint written (stage=prior prior_epoch=27 epoch=0 step=0)
+[Pretrain] Epoch 28: all_loss=1.8993 mask_loss=2.0153 replace_loss=2.4849 keep_loss=0.4711
+>>> checkpoint written (stage=prior prior_epoch=28 epoch=0 step=0)
+[Pretrain] Epoch 29: all_loss=1.8954 mask_loss=2.0104 replace_loss=2.4890 keep_loss=0.4677
+>>> checkpoint written (stage=prior prior_epoch=29 epoch=0 step=0)
+[Pretrain] Epoch 30: all_loss=1.8917 mask_loss=2.0065 replace_loss=2.4830 keep_loss=0.4674
+>>> checkpoint written (stage=prior prior_epoch=30 epoch=0 step=0)
+[Pretrain] Epoch 31: all_loss=1.8878 mask_loss=2.0035 replace_loss=2.4731 keep_loss=0.4627
+>>> checkpoint written (stage=prior prior_epoch=31 epoch=0 step=0)
+[Pretrain] Epoch 32: all_loss=1.8839 mask_loss=1.9987 replace_loss=2.4731 keep_loss=0.4616
+>>> checkpoint written (stage=prior prior_epoch=32 epoch=0 step=0)
+[Pretrain] Epoch 33: all_loss=1.8822 mask_loss=1.9969 replace_loss=2.4706 keep_loss=0.4614
+>>> checkpoint written (stage=prior prior_epoch=33 epoch=0 step=0)
+[Pretrain] Epoch 34: all_loss=1.8784 mask_loss=1.9927 replace_loss=2.4667 keep_loss=0.4609
+>>> checkpoint written (stage=prior prior_epoch=34 epoch=0 step=0)
+[Pretrain] Epoch 35: all_loss=1.8727 mask_loss=1.9871 replace_loss=2.4598 keep_loss=0.4555
+>>> checkpoint written (stage=prior prior_epoch=35 epoch=0 step=0)
+[Pretrain] Epoch 36: all_loss=1.8701 mask_loss=1.9845 replace_loss=2.4518 keep_loss=0.4583
+>>> checkpoint written (stage=prior prior_epoch=36 epoch=0 step=0)
+[Pretrain] Epoch 37: all_loss=1.8679 mask_loss=1.9830 replace_loss=2.4447 keep_loss=0.4555
+>>> checkpoint written (stage=prior prior_epoch=37 epoch=0 step=0)
+[Pretrain] Epoch 38: all_loss=1.8628 mask_loss=1.9765 replace_loss=2.4476 keep_loss=0.4536
+>>> checkpoint written (stage=prior prior_epoch=38 epoch=0 step=0)
+[Pretrain] Epoch 39: all_loss=1.8602 mask_loss=1.9749 replace_loss=2.4330 keep_loss=0.4541
+>>> checkpoint written (stage=prior prior_epoch=39 epoch=0 step=0)
+[Pretrain] Epoch 40: all_loss=1.8572 mask_loss=1.9716 replace_loss=2.4329 keep_loss=0.4506
+>>> checkpoint written (stage=prior prior_epoch=40 epoch=0 step=0)
+[Pretrain] Epoch 41: all_loss=1.8542 mask_loss=1.9692 replace_loss=2.4234 keep_loss=0.4494
+>>> checkpoint written (stage=prior prior_epoch=41 epoch=0 step=0)
+[Pretrain] Epoch 42: all_loss=1.8517 mask_loss=1.9660 replace_loss=2.4246 keep_loss=0.4482
+>>> checkpoint written (stage=prior prior_epoch=42 epoch=0 step=0)
+[Pretrain] Epoch 43: all_loss=1.8476 mask_loss=1.9619 replace_loss=2.4180 keep_loss=0.4465
+>>> checkpoint written (stage=prior prior_epoch=43 epoch=0 step=0)
+[Pretrain] Epoch 44: all_loss=1.8455 mask_loss=1.9602 replace_loss=2.4109 keep_loss=0.4459
+>>> checkpoint written (stage=prior prior_epoch=44 epoch=0 step=0)
+[Pretrain] Epoch 45: all_loss=1.8424 mask_loss=1.9567 replace_loss=2.4096 keep_loss=0.4448
+>>> checkpoint written (stage=prior prior_epoch=45 epoch=0 step=0)
+[Pretrain] Epoch 46: all_loss=1.8383 mask_loss=1.9521 replace_loss=2.4051 keep_loss=0.4448
+>>> checkpoint written (stage=prior prior_epoch=46 epoch=0 step=0)
+[Pretrain] Epoch 47: all_loss=1.8370 mask_loss=1.9503 replace_loss=2.4077 keep_loss=0.4435
+>>> checkpoint written (stage=prior prior_epoch=47 epoch=0 step=0)
+[Pretrain] Epoch 48: all_loss=1.8314 mask_loss=1.9454 replace_loss=2.3947 keep_loss=0.4402
+>>> checkpoint written (stage=prior prior_epoch=48 epoch=0 step=0)
+[Pretrain] Epoch 49: all_loss=1.8310 mask_loss=1.9451 replace_loss=2.3895 keep_loss=0.4433
+>>> checkpoint written (stage=prior prior_epoch=49 epoch=0 step=0)
+[Pretrain] Epoch 50: all_loss=1.8289 mask_loss=1.9430 replace_loss=2.3892 keep_loss=0.4394
+>>> checkpoint written (stage=prior prior_epoch=50 epoch=0 step=0)
+[Pretrain] Epoch 51: all_loss=1.8235 mask_loss=1.9365 replace_loss=2.3887 keep_loss=0.4376
+>>> checkpoint written (stage=prior prior_epoch=51 epoch=0 step=0)
+[Pretrain] Epoch 52: all_loss=1.8201 mask_loss=1.9335 replace_loss=2.3787 keep_loss=0.4367
+>>> checkpoint written (stage=prior prior_epoch=52 epoch=0 step=0)
+[Pretrain] Epoch 53: all_loss=1.8166 mask_loss=1.9285 replace_loss=2.3821 keep_loss=0.4387
+>>> checkpoint written (stage=prior prior_epoch=53 epoch=0 step=0)
+[Pretrain] Epoch 54: all_loss=1.8146 mask_loss=1.9270 replace_loss=2.3769 keep_loss=0.4351
+>>> checkpoint written (stage=prior prior_epoch=54 epoch=0 step=0)
+[Pretrain] Epoch 55: all_loss=1.8130 mask_loss=1.9268 replace_loss=2.3642 keep_loss=0.4344
+>>> checkpoint written (stage=prior prior_epoch=55 epoch=0 step=0)
+[Pretrain] Epoch 56: all_loss=1.8103 mask_loss=1.9240 replace_loss=2.3638 keep_loss=0.4305
+>>> checkpoint written (stage=prior prior_epoch=56 epoch=0 step=0)
+[Pretrain] Epoch 57: all_loss=1.8065 mask_loss=1.9185 replace_loss=2.3668 keep_loss=0.4326
+>>> checkpoint written (stage=prior prior_epoch=57 epoch=0 step=0)
+[Pretrain] Epoch 58: all_loss=1.8028 mask_loss=1.9157 replace_loss=2.3556 keep_loss=0.4293
+>>> checkpoint written (stage=prior prior_epoch=58 epoch=0 step=0)
+[Pretrain] Epoch 59: all_loss=1.7999 mask_loss=1.9116 replace_loss=2.3587 keep_loss=0.4300
+>>> checkpoint written (stage=prior prior_epoch=59 epoch=0 step=0)
+[Pretrain] Epoch 60: all_loss=1.7978 mask_loss=1.9096 replace_loss=2.3557 keep_loss=0.4276
+>>> checkpoint written (stage=prior prior_epoch=60 epoch=0 step=0)
+[Pretrain] Epoch 61: all_loss=1.7960 mask_loss=1.9084 replace_loss=2.3480 keep_loss=0.4266
+>>> checkpoint written (stage=prior prior_epoch=61 epoch=0 step=0)
+[Pretrain] Epoch 62: all_loss=1.7914 mask_loss=1.9029 replace_loss=2.3459 keep_loss=0.4267
+>>> checkpoint written (stage=prior prior_epoch=62 epoch=0 step=0)
+[Pretrain] Epoch 63: all_loss=1.7912 mask_loss=1.9021 replace_loss=2.3497 keep_loss=0.4271
+>>> checkpoint written (stage=prior prior_epoch=63 epoch=0 step=0)
+[Pretrain] Epoch 64: all_loss=1.7864 mask_loss=1.8977 replace_loss=2.3370 keep_loss=0.4269
+>>> checkpoint written (stage=prior prior_epoch=64 epoch=0 step=0)
+[Pretrain] Epoch 65: all_loss=1.7850 mask_loss=1.8957 replace_loss=2.3429 keep_loss=0.4236
+>>> checkpoint written (stage=prior prior_epoch=65 epoch=0 step=0)
+[Pretrain] Epoch 66: all_loss=1.7820 mask_loss=1.8930 replace_loss=2.3335 keep_loss=0.4238
+>>> checkpoint written (stage=prior prior_epoch=66 epoch=0 step=0)
+[Pretrain] Epoch 67: all_loss=1.7791 mask_loss=1.8912 replace_loss=2.3227 keep_loss=0.4204
+>>> checkpoint written (stage=prior prior_epoch=67 epoch=0 step=0)
+[Pretrain] Epoch 68: all_loss=1.7761 mask_loss=1.8869 replace_loss=2.3263 keep_loss=0.4212
+>>> checkpoint written (stage=prior prior_epoch=68 epoch=0 step=0)
+[Pretrain] Epoch 69: all_loss=1.7733 mask_loss=1.8840 replace_loss=2.3213 keep_loss=0.4211
+>>> checkpoint written (stage=prior prior_epoch=69 epoch=0 step=0)
+[Pretrain] Epoch 70: all_loss=1.7714 mask_loss=1.8827 replace_loss=2.3168 keep_loss=0.4167
+>>> checkpoint written (stage=prior prior_epoch=70 epoch=0 step=0)
+[Pretrain] Epoch 71: all_loss=1.7703 mask_loss=1.8809 replace_loss=2.3187 keep_loss=0.4184
+>>> checkpoint written (stage=prior prior_epoch=71 epoch=0 step=0)
+[Pretrain] Epoch 72: all_loss=1.7686 mask_loss=1.8786 replace_loss=2.3216 keep_loss=0.4165
+>>> checkpoint written (stage=prior prior_epoch=72 epoch=0 step=0)
+[Pretrain] Epoch 73: all_loss=1.7637 mask_loss=1.8743 replace_loss=2.3096 keep_loss=0.4142
+>>> checkpoint written (stage=prior prior_epoch=73 epoch=0 step=0)
+[Pretrain] Epoch 74: all_loss=1.7631 mask_loss=1.8728 replace_loss=2.3123 keep_loss=0.4172
+>>> checkpoint written (stage=prior prior_epoch=74 epoch=0 step=0)
+[Pretrain] Epoch 75: all_loss=1.7597 mask_loss=1.8710 replace_loss=2.2968 keep_loss=0.4132
+>>> checkpoint written (stage=prior prior_epoch=75 epoch=0 step=0)
+[Pretrain] Epoch 76: all_loss=1.7594 mask_loss=1.8700 replace_loss=2.3006 keep_loss=0.4142
+>>> checkpoint written (stage=prior prior_epoch=76 epoch=0 step=0)
+[Pretrain] Epoch 77: all_loss=1.7557 mask_loss=1.8656 replace_loss=2.3009 keep_loss=0.4118
+>>> checkpoint written (stage=prior prior_epoch=77 epoch=0 step=0)
+[Pretrain] Epoch 78: all_loss=1.7528 mask_loss=1.8627 replace_loss=2.2955 keep_loss=0.4114
+>>> checkpoint written (stage=prior prior_epoch=78 epoch=0 step=0)
+[Pretrain] Epoch 79: all_loss=1.7523 mask_loss=1.8621 replace_loss=2.2955 keep_loss=0.4115
+>>> checkpoint written (stage=prior prior_epoch=79 epoch=0 step=0)
+[Pretrain] Epoch 80: all_loss=1.7517 mask_loss=1.8608 replace_loss=2.2987 keep_loss=0.4128
+>>> checkpoint written (stage=prior prior_epoch=80 epoch=0 step=0)
+[Pretrain] Epoch 81: all_loss=1.7495 mask_loss=1.8600 replace_loss=2.2855 keep_loss=0.4107
+>>> checkpoint written (stage=prior prior_epoch=81 epoch=0 step=0)
+[Pretrain] Epoch 82: all_loss=1.7471 mask_loss=1.8568 replace_loss=2.2896 keep_loss=0.4077
+>>> checkpoint written (stage=prior prior_epoch=82 epoch=0 step=0)
+[Pretrain] Epoch 83: all_loss=1.7446 mask_loss=1.8557 replace_loss=2.2727 keep_loss=0.4084
+>>> checkpoint written (stage=prior prior_epoch=83 epoch=0 step=0)
+[Pretrain] Epoch 84: all_loss=1.7425 mask_loss=1.8529 replace_loss=2.2738 keep_loss=0.4078
+>>> checkpoint written (stage=prior prior_epoch=84 epoch=0 step=0)
+[Pretrain] Epoch 85: all_loss=1.7407 mask_loss=1.8504 replace_loss=2.2757 keep_loss=0.4078
+>>> checkpoint written (stage=prior prior_epoch=85 epoch=0 step=0)
+[Pretrain] Epoch 86: all_loss=1.7402 mask_loss=1.8494 replace_loss=2.2786 keep_loss=0.4083
+>>> checkpoint written (stage=prior prior_epoch=86 epoch=0 step=0)
+[Pretrain] Epoch 87: all_loss=1.7367 mask_loss=1.8467 replace_loss=2.2682 keep_loss=0.4053
+>>> checkpoint written (stage=prior prior_epoch=87 epoch=0 step=0)
+[Pretrain] Epoch 88: all_loss=1.7333 mask_loss=1.8428 replace_loss=2.2640 keep_loss=0.4063
+>>> checkpoint written (stage=prior prior_epoch=88 epoch=0 step=0)
+[Pretrain] Epoch 89: all_loss=1.7323 mask_loss=1.8422 replace_loss=2.2606 keep_loss=0.4042
+>>> checkpoint written (stage=prior prior_epoch=89 epoch=0 step=0)
+[Pretrain] Epoch 90: all_loss=1.7319 mask_loss=1.8412 replace_loss=2.2648 keep_loss=0.4035
+>>> checkpoint written (stage=prior prior_epoch=90 epoch=0 step=0)
+[Pretrain] Epoch 91: all_loss=1.7302 mask_loss=1.8397 replace_loss=2.2618 keep_loss=0.4025
+>>> checkpoint written (stage=prior prior_epoch=91 epoch=0 step=0)
+[Pretrain] Epoch 92: all_loss=1.7278 mask_loss=1.8371 replace_loss=2.2578 keep_loss=0.4031
+>>> checkpoint written (stage=prior prior_epoch=92 epoch=0 step=0)
+[Pretrain] Epoch 93: all_loss=1.7270 mask_loss=1.8361 replace_loss=2.2587 keep_loss=0.4018
+>>> checkpoint written (stage=prior prior_epoch=93 epoch=0 step=0)
+[Pretrain] Epoch 94: all_loss=1.7249 mask_loss=1.8336 replace_loss=2.2581 keep_loss=0.4021
+>>> checkpoint written (stage=prior prior_epoch=94 epoch=0 step=0)
+[Pretrain] Epoch 95: all_loss=1.7209 mask_loss=1.8297 replace_loss=2.2502 keep_loss=0.4008
+>>> checkpoint written (stage=prior prior_epoch=95 epoch=0 step=0)
+[Pretrain] Epoch 96: all_loss=1.7216 mask_loss=1.8308 replace_loss=2.2481 keep_loss=0.4005
+>>> checkpoint written (stage=prior prior_epoch=96 epoch=0 step=0)
+[Pretrain] Epoch 97: all_loss=1.7190 mask_loss=1.8275 replace_loss=2.2491 keep_loss=0.4001
+>>> checkpoint written (stage=prior prior_epoch=97 epoch=0 step=0)
+[Pretrain] Epoch 98: all_loss=1.7156 mask_loss=1.8244 replace_loss=2.2417 keep_loss=0.3984
+>>> checkpoint written (stage=prior prior_epoch=98 epoch=0 step=0)
+[Pretrain] Epoch 99: all_loss=1.7141 mask_loss=1.8230 replace_loss=2.2383 keep_loss=0.3977
+>>> checkpoint written (stage=prior prior_epoch=99 epoch=0 step=0)
+[Pretrain] Epoch 100: all_loss=1.7136 mask_loss=1.8218 replace_loss=2.2408 keep_loss=0.3997
+>>> checkpoint written (stage=prior prior_epoch=100 epoch=0 step=0)
+[Pretrain] Epoch 101: all_loss=1.7134 mask_loss=1.8217 replace_loss=2.2406 keep_loss=0.3990
+>>> checkpoint written (stage=prior prior_epoch=101 epoch=0 step=0)
+[Pretrain] Epoch 102: all_loss=1.7097 mask_loss=1.8174 replace_loss=2.2360 keep_loss=0.4002
+>>> checkpoint written (stage=prior prior_epoch=102 epoch=0 step=0)
+[Pretrain] Epoch 103: all_loss=1.7075 mask_loss=1.8158 replace_loss=2.2322 keep_loss=0.3950
+>>> checkpoint written (stage=prior prior_epoch=103 epoch=0 step=0)
+[Pretrain] Epoch 104: all_loss=1.7056 mask_loss=1.8138 replace_loss=2.2275 keep_loss=0.3971
+>>> checkpoint written (stage=prior prior_epoch=104 epoch=0 step=0)
+[Pretrain] Epoch 105: all_loss=1.7047 mask_loss=1.8125 replace_loss=2.2310 keep_loss=0.3941
+>>> checkpoint written (stage=prior prior_epoch=105 epoch=0 step=0)
+[Pretrain] Epoch 106: all_loss=1.7030 mask_loss=1.8117 replace_loss=2.2203 keep_loss=0.3946
+>>> checkpoint written (stage=prior prior_epoch=106 epoch=0 step=0)
+[Pretrain] Epoch 107: all_loss=1.7005 mask_loss=1.8084 replace_loss=2.2209 keep_loss=0.3951
+>>> checkpoint written (stage=prior prior_epoch=107 epoch=0 step=0)
+[Pretrain] Epoch 108: all_loss=1.6975 mask_loss=1.8040 replace_loss=2.2272 keep_loss=0.3943
+>>> checkpoint written (stage=prior prior_epoch=108 epoch=0 step=0)
+[Pretrain] Epoch 109: all_loss=1.6957 mask_loss=1.8034 replace_loss=2.2155 keep_loss=0.3928
+>>> checkpoint written (stage=prior prior_epoch=109 epoch=0 step=0)
+[Pretrain] Epoch 110: all_loss=1.6935 mask_loss=1.8004 replace_loss=2.2178 keep_loss=0.3923
+>>> checkpoint written (stage=prior prior_epoch=110 epoch=0 step=0)
+[Pretrain] Epoch 111: all_loss=1.6923 mask_loss=1.7997 replace_loss=2.2100 keep_loss=0.3935
+>>> checkpoint written (stage=prior prior_epoch=111 epoch=0 step=0)
+[Pretrain] Epoch 112: all_loss=1.6898 mask_loss=1.7971 replace_loss=2.2074 keep_loss=0.3917
+>>> checkpoint written (stage=prior prior_epoch=112 epoch=0 step=0)
+[Pretrain] Epoch 113: all_loss=1.6894 mask_loss=1.7964 replace_loss=2.2090 keep_loss=0.3916
+>>> checkpoint written (stage=prior prior_epoch=113 epoch=0 step=0)
+[Pretrain] Epoch 114: all_loss=1.6877 mask_loss=1.7954 replace_loss=2.2026 keep_loss=0.3897
+>>> checkpoint written (stage=prior prior_epoch=114 epoch=0 step=0)
+[Pretrain] Epoch 115: all_loss=1.6860 mask_loss=1.7937 replace_loss=2.1992 keep_loss=0.3886
+>>> checkpoint written (stage=prior prior_epoch=115 epoch=0 step=0)
+[Pretrain] Epoch 116: all_loss=1.6853 mask_loss=1.7911 replace_loss=2.2124 keep_loss=0.3894
+>>> checkpoint written (stage=prior prior_epoch=116 epoch=0 step=0)
+[Pretrain] Epoch 117: all_loss=1.6826 mask_loss=1.7892 replace_loss=2.2016 keep_loss=0.3883
+>>> checkpoint written (stage=prior prior_epoch=117 epoch=0 step=0)
+[Pretrain] Epoch 118: all_loss=1.6803 mask_loss=1.7864 replace_loss=2.2017 keep_loss=0.3879
+>>> checkpoint written (stage=prior prior_epoch=118 epoch=0 step=0)
+[Pretrain] Epoch 119: all_loss=1.6780 mask_loss=1.7837 replace_loss=2.2010 keep_loss=0.3875
+>>> checkpoint written (stage=prior prior_epoch=119 epoch=0 step=0)
+[Pretrain] Epoch 120: all_loss=1.6751 mask_loss=1.7812 replace_loss=2.1926 keep_loss=0.3857
+>>> checkpoint written (stage=prior prior_epoch=120 epoch=0 step=0)
+[Pretrain] Epoch 121: all_loss=1.6734 mask_loss=1.7800 replace_loss=2.1876 keep_loss=0.3842
+>>> checkpoint written (stage=prior prior_epoch=121 epoch=0 step=0)
+[Pretrain] Epoch 122: all_loss=1.6743 mask_loss=1.7805 replace_loss=2.1909 keep_loss=0.3859
+>>> checkpoint written (stage=prior prior_epoch=122 epoch=0 step=0)
+[Pretrain] Epoch 123: all_loss=1.6702 mask_loss=1.7763 replace_loss=2.1831 keep_loss=0.3853
+>>> checkpoint written (stage=prior prior_epoch=123 epoch=0 step=0)
+[Pretrain] Epoch 124: all_loss=1.6704 mask_loss=1.7762 replace_loss=2.1853 keep_loss=0.3867
+>>> checkpoint written (stage=prior prior_epoch=124 epoch=0 step=0)
+[Pretrain] Epoch 125: all_loss=1.6684 mask_loss=1.7729 replace_loss=2.1915 keep_loss=0.3862
+>>> checkpoint written (stage=prior prior_epoch=125 epoch=0 step=0)
+[Pretrain] Epoch 126: all_loss=1.6655 mask_loss=1.7718 replace_loss=2.1724 keep_loss=0.3844
+>>> checkpoint written (stage=prior prior_epoch=126 epoch=0 step=0)
+[Pretrain] Epoch 127: all_loss=1.6648 mask_loss=1.7703 replace_loss=2.1811 keep_loss=0.3821
+>>> checkpoint written (stage=prior prior_epoch=127 epoch=0 step=0)
+[Pretrain] Epoch 128: all_loss=1.6631 mask_loss=1.7687 replace_loss=2.1766 keep_loss=0.3820
+>>> checkpoint written (stage=prior prior_epoch=128 epoch=0 step=0)
+[Pretrain] Epoch 129: all_loss=1.6596 mask_loss=1.7656 replace_loss=2.1681 keep_loss=0.3801
+>>> checkpoint written (stage=prior prior_epoch=129 epoch=0 step=0)
+[Pretrain] Epoch 130: all_loss=1.6582 mask_loss=1.7637 replace_loss=2.1680 keep_loss=0.3818
+>>> checkpoint written (stage=prior prior_epoch=130 epoch=0 step=0)
+[Pretrain] Epoch 131: all_loss=1.6569 mask_loss=1.7624 replace_loss=2.1662 keep_loss=0.3797
+>>> checkpoint written (stage=prior prior_epoch=131 epoch=0 step=0)
+[Pretrain] Epoch 132: all_loss=1.6557 mask_loss=1.7608 replace_loss=2.1669 keep_loss=0.3802
+>>> checkpoint written (stage=prior prior_epoch=132 epoch=0 step=0)
+[Pretrain] Epoch 133: all_loss=1.6541 mask_loss=1.7586 replace_loss=2.1671 keep_loss=0.3810
+>>> checkpoint written (stage=prior prior_epoch=133 epoch=0 step=0)
+[Pretrain] Epoch 134: all_loss=1.6528 mask_loss=1.7577 replace_loss=2.1656 keep_loss=0.3775
+>>> checkpoint written (stage=prior prior_epoch=134 epoch=0 step=0)
+[Pretrain] Epoch 135: all_loss=1.6493 mask_loss=1.7547 replace_loss=2.1534 keep_loss=0.3788
+>>> checkpoint written (stage=prior prior_epoch=135 epoch=0 step=0)
+[Pretrain] Epoch 136: all_loss=1.6496 mask_loss=1.7544 replace_loss=2.1602 keep_loss=0.3765
+>>> checkpoint written (stage=prior prior_epoch=136 epoch=0 step=0)
+[Pretrain] Epoch 137: all_loss=1.6499 mask_loss=1.7546 replace_loss=2.1579 keep_loss=0.3803
+>>> checkpoint written (stage=prior prior_epoch=137 epoch=0 step=0)
+[Pretrain] Epoch 138: all_loss=1.6456 mask_loss=1.7495 replace_loss=2.1603 keep_loss=0.3762
+>>> checkpoint written (stage=prior prior_epoch=138 epoch=0 step=0)
+[Pretrain] Epoch 139: all_loss=1.6428 mask_loss=1.7479 replace_loss=2.1457 keep_loss=0.3753
+>>> checkpoint written (stage=prior prior_epoch=139 epoch=0 step=0)
+[Pretrain] Epoch 140: all_loss=1.6415 mask_loss=1.7459 replace_loss=2.1476 keep_loss=0.3765
+>>> checkpoint written (stage=prior prior_epoch=140 epoch=0 step=0)
+[Pretrain] Epoch 141: all_loss=1.6409 mask_loss=1.7442 replace_loss=2.1549 keep_loss=0.3759
+>>> checkpoint written (stage=prior prior_epoch=141 epoch=0 step=0)
+[Pretrain] Epoch 142: all_loss=1.6384 mask_loss=1.7430 replace_loss=2.1404 keep_loss=0.3752
+>>> checkpoint written (stage=prior prior_epoch=142 epoch=0 step=0)
+[Pretrain] Epoch 143: all_loss=1.6366 mask_loss=1.7408 replace_loss=2.1403 keep_loss=0.3754
+>>> checkpoint written (stage=prior prior_epoch=143 epoch=0 step=0)
+[Pretrain] Epoch 144: all_loss=1.6363 mask_loss=1.7410 replace_loss=2.1365 keep_loss=0.3744
+>>> checkpoint written (stage=prior prior_epoch=144 epoch=0 step=0)
+[Pretrain] Epoch 145: all_loss=1.6337 mask_loss=1.7371 replace_loss=2.1400 keep_loss=0.3760
+>>> checkpoint written (stage=prior prior_epoch=145 epoch=0 step=0)
+[Pretrain] Epoch 146: all_loss=1.6319 mask_loss=1.7355 replace_loss=2.1382 keep_loss=0.3727
+>>> checkpoint written (stage=prior prior_epoch=146 epoch=0 step=0)
+[Pretrain] Epoch 147: all_loss=1.6304 mask_loss=1.7346 replace_loss=2.1319 keep_loss=0.3711
+>>> checkpoint written (stage=prior prior_epoch=147 epoch=0 step=0)
+[Pretrain] Epoch 148: all_loss=1.6287 mask_loss=1.7322 replace_loss=2.1334 keep_loss=0.3717
+>>> checkpoint written (stage=prior prior_epoch=148 epoch=0 step=0)
+[Pretrain] Epoch 149: all_loss=1.6270 mask_loss=1.7306 replace_loss=2.1290 keep_loss=0.3710
+>>> checkpoint written (stage=prior prior_epoch=149 epoch=0 step=0)
+[Pretrain] Epoch 150: all_loss=1.6265 mask_loss=1.7301 replace_loss=2.1282 keep_loss=0.3716
+>>> checkpoint written (stage=prior prior_epoch=150 epoch=0 step=0)
+[Pretrain] Epoch 151: all_loss=1.6228 mask_loss=1.7261 replace_loss=2.1264 keep_loss=0.3682
+>>> checkpoint written (stage=prior prior_epoch=151 epoch=0 step=0)
+[Pretrain] Epoch 152: all_loss=1.6240 mask_loss=1.7277 replace_loss=2.1229 keep_loss=0.3710
+>>> checkpoint written (stage=prior prior_epoch=152 epoch=0 step=0)
+[Pretrain] Epoch 153: all_loss=1.6194 mask_loss=1.7219 replace_loss=2.1226 keep_loss=0.3709
+>>> checkpoint written (stage=prior prior_epoch=153 epoch=0 step=0)
+[Pretrain] Epoch 154: all_loss=1.6194 mask_loss=1.7233 replace_loss=2.1146 keep_loss=0.3678
+>>> checkpoint written (stage=prior prior_epoch=154 epoch=0 step=0)
+[Pretrain] Epoch 155: all_loss=1.6200 mask_loss=1.7241 replace_loss=2.1132 keep_loss=0.3689
+>>> checkpoint written (stage=prior prior_epoch=155 epoch=0 step=0)
+[Pretrain] Epoch 156: all_loss=1.6172 mask_loss=1.7201 replace_loss=2.1185 keep_loss=0.3681
+>>> checkpoint written (stage=prior prior_epoch=156 epoch=0 step=0)
+[Pretrain] Epoch 157: all_loss=1.6153 mask_loss=1.7187 replace_loss=2.1122 keep_loss=0.3665
+>>> checkpoint written (stage=prior prior_epoch=157 epoch=0 step=0)
+[Pretrain] Epoch 158: all_loss=1.6122 mask_loss=1.7152 replace_loss=2.1093 keep_loss=0.3661
+>>> checkpoint written (stage=prior prior_epoch=158 epoch=0 step=0)
+[Pretrain] Epoch 159: all_loss=1.6125 mask_loss=1.7153 replace_loss=2.1106 keep_loss=0.3664
+>>> checkpoint written (stage=prior prior_epoch=159 epoch=0 step=0)
+[Pretrain] Epoch 160: all_loss=1.6159 mask_loss=1.7191 replace_loss=2.1115 keep_loss=0.3692
+>>> checkpoint written (stage=prior prior_epoch=160 epoch=0 step=0)
+[Pretrain] Epoch 161: all_loss=1.6120 mask_loss=1.7151 replace_loss=2.1062 keep_loss=0.3676
+>>> checkpoint written (stage=prior prior_epoch=161 epoch=0 step=0)
+[Pretrain] Epoch 162: all_loss=1.6111 mask_loss=1.7134 replace_loss=2.1103 keep_loss=0.3682
+>>> checkpoint written (stage=prior prior_epoch=162 epoch=0 step=0)
+[Pretrain] Epoch 163: all_loss=1.6070 mask_loss=1.7094 replace_loss=2.1035 keep_loss=0.3658
+>>> checkpoint written (stage=prior prior_epoch=163 epoch=0 step=0)
+[Pretrain] Epoch 164: all_loss=1.6064 mask_loss=1.7089 replace_loss=2.1033 keep_loss=0.3639
+>>> checkpoint written (stage=prior prior_epoch=164 epoch=0 step=0)
+[Pretrain] Epoch 165: all_loss=1.6055 mask_loss=1.7077 replace_loss=2.1002 keep_loss=0.3671
+>>> checkpoint written (stage=prior prior_epoch=165 epoch=0 step=0)
+[Pretrain] Epoch 166: all_loss=1.6044 mask_loss=1.7070 replace_loss=2.1009 keep_loss=0.3618
+>>> checkpoint written (stage=prior prior_epoch=166 epoch=0 step=0)
+[Pretrain] Epoch 167: all_loss=1.6032 mask_loss=1.7048 replace_loss=2.1028 keep_loss=0.3651
+>>> checkpoint written (stage=prior prior_epoch=167 epoch=0 step=0)
+[Pretrain] Epoch 168: all_loss=1.6036 mask_loss=1.7059 replace_loss=2.0979 keep_loss=0.3653
+>>> checkpoint written (stage=prior prior_epoch=168 epoch=0 step=0)
+[Pretrain] Epoch 169: all_loss=1.6014 mask_loss=1.7042 replace_loss=2.0916 keep_loss=0.3638
+>>> checkpoint written (stage=prior prior_epoch=169 epoch=0 step=0)
+[Pretrain] Epoch 170: all_loss=1.6005 mask_loss=1.7022 replace_loss=2.0994 keep_loss=0.3621
+>>> checkpoint written (stage=prior prior_epoch=170 epoch=0 step=0)
+[Pretrain] Epoch 171: all_loss=1.5988 mask_loss=1.7011 replace_loss=2.0902 keep_loss=0.3632
+>>> checkpoint written (stage=prior prior_epoch=171 epoch=0 step=0)
+[Pretrain] Epoch 172: all_loss=1.6003 mask_loss=1.7021 replace_loss=2.0966 keep_loss=0.3640
+>>> checkpoint written (stage=prior prior_epoch=172 epoch=0 step=0)
+[Pretrain] Epoch 173: all_loss=1.5981 mask_loss=1.6997 replace_loss=2.0938 keep_loss=0.3640
+>>> checkpoint written (stage=prior prior_epoch=173 epoch=0 step=0)
+[Pretrain] Epoch 174: all_loss=1.5961 mask_loss=1.6979 replace_loss=2.0908 keep_loss=0.3617
+>>> checkpoint written (stage=prior prior_epoch=174 epoch=0 step=0)
+[Pretrain] Epoch 175: all_loss=1.5982 mask_loss=1.7003 replace_loss=2.0885 keep_loss=0.3650
+>>> checkpoint written (stage=prior prior_epoch=175 epoch=0 step=0)
+[Pretrain] Epoch 176: all_loss=1.5952 mask_loss=1.6971 replace_loss=2.0862 keep_loss=0.3625
+>>> checkpoint written (stage=prior prior_epoch=176 epoch=0 step=0)
+[Pretrain] Epoch 177: all_loss=1.5923 mask_loss=1.6941 replace_loss=2.0831 keep_loss=0.3614
+>>> checkpoint written (stage=prior prior_epoch=177 epoch=0 step=0)
+[Pretrain] Epoch 178: all_loss=1.5949 mask_loss=1.6967 replace_loss=2.0883 keep_loss=0.3615
+>>> checkpoint written (stage=prior prior_epoch=178 epoch=0 step=0)
+[Pretrain] Epoch 179: all_loss=1.5957 mask_loss=1.6982 replace_loss=2.0862 keep_loss=0.3595
+>>> checkpoint written (stage=prior prior_epoch=179 epoch=0 step=0)
+[Pretrain] Epoch 180: all_loss=1.5932 mask_loss=1.6955 replace_loss=2.0833 keep_loss=0.3591
+>>> checkpoint written (stage=prior prior_epoch=180 epoch=0 step=0)
+[Pretrain] Epoch 181: all_loss=1.5917 mask_loss=1.6923 replace_loss=2.0898 keep_loss=0.3626
+>>> checkpoint written (stage=prior prior_epoch=181 epoch=0 step=0)
+[Pretrain] Epoch 182: all_loss=1.5923 mask_loss=1.6936 replace_loss=2.0858 keep_loss=0.3618
+>>> checkpoint written (stage=prior prior_epoch=182 epoch=0 step=0)
+[Pretrain] Epoch 183: all_loss=1.5914 mask_loss=1.6926 replace_loss=2.0852 keep_loss=0.3619
+>>> checkpoint written (stage=prior prior_epoch=183 epoch=0 step=0)
+[Pretrain] Epoch 184: all_loss=1.5912 mask_loss=1.6925 replace_loss=2.0845 keep_loss=0.3610
+>>> checkpoint written (stage=prior prior_epoch=184 epoch=0 step=0)
+[Pretrain] Epoch 185: all_loss=1.5893 mask_loss=1.6906 replace_loss=2.0815 keep_loss=0.3606
+>>> checkpoint written (stage=prior prior_epoch=185 epoch=0 step=0)
+[Pretrain] Epoch 186: all_loss=1.5894 mask_loss=1.6909 replace_loss=2.0829 keep_loss=0.3581
+>>> checkpoint written (stage=prior prior_epoch=186 epoch=0 step=0)
+[Pretrain] Epoch 187: all_loss=1.5914 mask_loss=1.6933 replace_loss=2.0822 keep_loss=0.3589
+>>> checkpoint written (stage=prior prior_epoch=187 epoch=0 step=0)
+[Pretrain] Epoch 188: all_loss=1.5900 mask_loss=1.6919 replace_loss=2.0798 keep_loss=0.3591
+>>> checkpoint written (stage=prior prior_epoch=188 epoch=0 step=0)
+[Pretrain] Epoch 189: all_loss=1.5907 mask_loss=1.6924 replace_loss=2.0810 keep_loss=0.3610
+>>> checkpoint written (stage=prior prior_epoch=189 epoch=0 step=0)
+[Pretrain] Epoch 190: all_loss=1.5880 mask_loss=1.6893 replace_loss=2.0794 keep_loss=0.3602
+>>> checkpoint written (stage=prior prior_epoch=190 epoch=0 step=0)
+[Pretrain] Epoch 191: all_loss=1.5866 mask_loss=1.6879 replace_loss=2.0785 keep_loss=0.3581
+>>> checkpoint written (stage=prior prior_epoch=191 epoch=0 step=0)
+[Pretrain] Epoch 192: all_loss=1.5900 mask_loss=1.6916 replace_loss=2.0837 keep_loss=0.3576
+>>> checkpoint written (stage=prior prior_epoch=192 epoch=0 step=0)
+[Pretrain] Epoch 193: all_loss=1.5869 mask_loss=1.6885 replace_loss=2.0768 keep_loss=0.3583
+>>> checkpoint written (stage=prior prior_epoch=193 epoch=0 step=0)
+[Pretrain] Epoch 194: all_loss=1.5874 mask_loss=1.6885 replace_loss=2.0788 keep_loss=0.3611
+>>> checkpoint written (stage=prior prior_epoch=194 epoch=0 step=0)
+[Pretrain] Epoch 195: all_loss=1.5894 mask_loss=1.6910 replace_loss=2.0805 keep_loss=0.3595
+>>> checkpoint written (stage=prior prior_epoch=195 epoch=0 step=0)
+[Pretrain] Epoch 196: all_loss=1.5865 mask_loss=1.6875 replace_loss=2.0790 keep_loss=0.3597
+>>> checkpoint written (stage=prior prior_epoch=196 epoch=0 step=0)
+[Pretrain] Epoch 197: all_loss=1.5875 mask_loss=1.6896 replace_loss=2.0722 keep_loss=0.3591
+>>> checkpoint written (stage=prior prior_epoch=197 epoch=0 step=0)
+[Pretrain] Epoch 198: all_loss=1.5877 mask_loss=1.6891 replace_loss=2.0798 keep_loss=0.3588
+>>> checkpoint written (stage=prior prior_epoch=198 epoch=0 step=0)
+[Pretrain] Epoch 199: all_loss=1.5858 mask_loss=1.6874 replace_loss=2.0727 keep_loss=0.3598
+>>> checkpoint written (stage=prior prior_epoch=199 epoch=0 step=0)
+[Pretrain] Epoch 200: all_loss=1.5878 mask_loss=1.6890 replace_loss=2.0798 keep_loss=0.3603
+>>> checkpoint written (stage=prior prior_epoch=200 epoch=0 step=0)
+Stage 1 (mask-prior IPA pretraining) complete
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=1 step=1865)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=2 step=3730)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=3 step=5595)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=4 step=7460)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=5 step=9325)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=6 step=11190)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=7 step=13055)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=8 step=14920)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=9 step=16785)
+>>> checkpoint written (stage=diffusion prior_epoch=200 epoch=10 step=18650)

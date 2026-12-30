@@ -50,5 +50,13 @@ traj_h5: null
 # DataLoader workers for training and for each val/test ensemble stream when online (each runs
 # DSSP, ~0.1 CPU-s per frame); keep request_cpus above this.
 loader_workers: 16
-# Frames per forward pass when running a window's 128 frames.
-eval_chunk_size: 8
+# Frames per forward pass when running a window's 128 frames. The reverse-diffusion loop's
+# per-step overhead is fixed per call, so a wider chunk amortizes it; the 2026-12-26 run used
+# 29 GB of the H200's 143 GB at chunk_size 8.
+eval_chunk_size: 64
+
+# Windows scored per protein during validation (null = all of them, which is what test uses).
+# WINDOW_STEP (32) is a quarter of WINDOW_LEN (128), so consecutive windows overlap by 75% and
+# scoring all 8766 of them spends most of the time re-scoring the same frames. One window per
+# protein, taken from the middle of the trajectory, is enough to rank checkpoints.
+val_windows_per_protein: 1

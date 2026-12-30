@@ -1,6 +1,8 @@
 import copy
 import datetime
 import os
+import random
+import sys
 import time
 
 import numpy as np
@@ -16,9 +18,6 @@ from utils import inf_iterator, enable_dropout, cal_stats_metric
 
 from dataloader.traj_dataset import average_frame_logits
 
-# lib/stats_utils.py is copied in flat next to this file (see ../README.md and
-# train.sh) -- fall back to walking up to a lib/ directory for local/dev runs
-# from inside the source tree.
 try:
     from stats_utils import ResidueMetrics, three_letter_codes
 except ImportError:
@@ -30,10 +29,6 @@ except ImportError:
             break
     from stats_utils import ResidueMetrics, three_letter_codes
 
-# Fixed one-letter amino-acid order MapDiff's 20-dim one-hot (`data.x[:, :20]`)
-# is built in -- see (upstream) data/generate_graph_cath.py's
-# `amino_acids_type` / evaluator.py's `blosum_aa_order`, both of which use
-# this exact order.
 AMINO_ACIDS = ['A', 'R', 'N', 'D', 'C', 'Q', 'E', 'G', 'H', 'I',
                'L', 'K', 'M', 'F', 'P', 'S', 'T', 'W', 'Y', 'V']
 
@@ -59,9 +54,10 @@ class MapDiffTrainer:
             save_and_sample_every=100,
             num_samples=25,
             ensemble_num=50,
+            val_ensemble_num=None,
             ddim_steps=50,
             sample_method='ddim',
-            early_stopping_patience=None,
+            early_stopping_patience_vals=None,
             early_stopping_min_delta=0.0,
     ):
         self.config = config
@@ -85,6 +81,11 @@ class MapDiffTrainer:
         self.model = diffusion_model.to(self.device)
         self.num_samples = num_samples
         self.ensemble_num = ensemble_num
+        # Validation only ranks checkpoints, so it can average far fewer MC-dropout samples than
+        # the final test pass: `_eval_batches` already averages each window's 128 frames
+        # (`average_frame_logits`), which supplies most of the variance reduction on its own.
+        # None keeps the test-time `ensemble_num` for validation too (upstream's behaviour).
+        self.val_ensemble_num = val_ensemble_num or ensemble_num
         self.ddim_steps = ddim_steps
         self.save_and_sample_every = save_and_sample_every
         self.batch_size = train_batch_size
@@ -108,11 +109,17 @@ class MapDiffTrainer:
         self.best_val_recovery, self.best_val_perplexity = 0, float('inf')
         self.best_val_top1 = 0.0
         self.best_model = None
-        # (validation only runs every `save_and_sample_every` epochs, so patience is effectively
-        # rounded up to that). `None` disables it; the best val epoch is still what test scores.
+        # Patience is counted in *validations*, not epochs: validation only runs every
+        # `save_and_sample_every` epochs, so an epoch-based patience below that cadence could
+        # never fire, and one just above it fired after an unpredictable number of actual
+        # measurements. 1 stops at the first validation that does not improve on the best.
+        # `None` disables it; the best val epoch is still what test scores.
         # A higher top-1 is better, so `early_stopping_min_delta` is the increase a new best needs.
-        self.early_stopping_patience = early_stopping_patience
+        self.early_stopping_patience_vals = early_stopping_patience_vals
         self.early_stopping_min_delta = early_stopping_min_delta
+        # Validations run since the last improvement; checkpointed so a resume does not forget
+        # that the previous validation already failed to improve.
+        self.vals_since_best = 0
 
         self.train_table = PrettyTable(["# Epoch", "# Step", "Train_loss"])
         self.val_table = PrettyTable(["# Epoch", "# Step", "Recovery", "Perplexity"])
@@ -121,6 +128,18 @@ class MapDiffTrainer:
         # Only used to head the LaTeX summary row `ResidueMetrics.summary_line` prints, the
         # same one scripts/train_residue_classifier.py's `run_val` ends with.
         self.num_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+
+        # self-checkpoint for htcondor
+        self.checkpoint_dir = os.environ.get('MAPDIFF_CKPT_DIR', './outputs/checkpoint')
+        self.checkpoint_path = os.path.join(self.checkpoint_dir, 'resume.pt')
+        self.checkpoint_every_epochs = int(os.environ.get('MAPDIFF_CKPT_EVERY_EPOCHS', '1'))
+        _budget = os.environ.get('MAPDIFF_WALL_BUDGET_S', '').strip()
+        self.wall_budget_s = float(_budget) if _budget else None
+        self.checkpoint_exit_code = int(os.environ.get('MAPDIFF_CKPT_EXIT_CODE', '85'))
+        self._wall_start = time.monotonic()
+        Path(self.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+
+        self.resumed_stage = self.load_checkpoint()
 
     @staticmethod
     def _batch_names(g_batch):
@@ -139,18 +158,23 @@ class MapDiffTrainer:
             names = [names]
         return list(names)
 
-    def _mc_logits(self, model, g_batch, ipa_batch):
-        """Mean over `ensemble_num` MC-dropout DDIM samples, on CPU (node-major rows)."""
+    def _mc_logits(self, model, g_batch, ipa_batch, ensemble_num=None):
+        """Mean over `ensemble_num` MC-dropout DDIM samples, on CPU (node-major rows).
+
+        `ensemble_num` defaults to the test-time `self.ensemble_num`; `_run_validation` passes
+        the cheaper `self.val_ensemble_num`.
+        """
+        ensemble_num = self.ensemble_num if ensemble_num is None else ensemble_num
         g_batch = g_batch.to(self.device)
         ipa_batch = ipa_batch.to(self.device) if ipa_batch is not None else None
         ens_logits = []
         if self.sample_method == 'ddim':
-            for _ in range(self.ensemble_num):
+            for _ in range(ensemble_num):
                 logits, _ = model.mc_ddim_sample(g_batch, ipa_batch, diverse=True, step=self.ddim_steps)
                 ens_logits.append(logits)
         return torch.stack(ens_logits).mean(dim=0).cpu()
 
-    def _eval_batches(self, loader, model, desc):
+    def _eval_batches(self, loader, model, desc, ensemble_num=None, on_batch=None):
         """Yield ``(logits, seq_onehot, batch_idx, names)`` per eval batch, all on CPU.
 
         A plain loader yields ``(g_batch, ipa_batch)`` (one structure per protein). A
@@ -160,10 +184,13 @@ class MapDiffTrainer:
         score one frame-averaged prediction per protein either way.
         """
         for batch in tqdm(loader, desc=desc, leave=False):
+            if on_batch is not None:
+                on_batch()
             if isinstance(batch, dict):
                 # Consume every chunk before reading num_frames/target: OnlineTrajEnsembles fills
                 # them in as its frames are featurized.
-                frame_logits = [self._mc_logits(model, g, ipa) for g, ipa in batch['chunks']]
+                frame_logits = [self._mc_logits(model, g, ipa, ensemble_num)
+                                for g, ipa in batch['chunks']]
                 if not frame_logits:
                     print(f"{batch['name']}: no frame could be featurized, skipping")
                     continue
@@ -172,7 +199,7 @@ class MapDiffTrainer:
                 yield logits, seq, np.zeros(seq.shape[0], dtype=np.int64), [batch['name']]
             else:
                 g_batch, ipa_batch = batch
-                logits = self._mc_logits(model, g_batch, ipa_batch)
+                logits = self._mc_logits(model, g_batch, ipa_batch, ensemble_num)
                 yield logits, g_batch.x.cpu(), g_batch.batch.cpu().numpy(), self._batch_names(g_batch)
 
     def _prior_train_epoch(self):
@@ -228,6 +255,148 @@ class MapDiffTrainer:
               f"replace_loss={replace_loss.item():.4f} keep_loss={keep_loss.item():.4f}")
         return all_loss, metrics
 
+    # ---- self-checkpoint / resume ------------------------------------------------------
+
+    def _checkpoint_state(self, stage):
+        """Everything needed to carry on from the top of the next epoch.
+
+        The dataloader iterator position is deliberately not saved -- `inf_iterator` reshuffles
+        anyway, and for `dataset.all_frames=true` each epoch draws a fresh set of frames, so
+        resuming mid-epoch would buy nothing.
+        """
+        return {
+            'stage': stage,
+            'prior_epoch': self.prior_epoch,
+            'prior_step': self.prior_step,
+            'prior_model': self.prior_model.state_dict(),
+            'prior_opt': self.prior_optimizer.state_dict(),
+            'prior_sched': self.prior_scheduler.state_dict() if self.prior_scheduler else None,
+            'epoch': self.epoch,
+            'step': self.step,
+            'model': self.model.state_dict(),
+            'opt': self.optimizer.state_dict(),
+            'sched': self.scheduler.state_dict() if self.scheduler else None,
+            'best_model': self.best_model.state_dict() if self.best_model is not None else None,
+            'best_val_step': self.best_val_step,
+            'best_val_epoch': self.best_val_epoch,
+            'best_val_recovery': self.best_val_recovery,
+            'best_val_perplexity': self.best_val_perplexity,
+            'vals_since_best': self.vals_since_best,
+            'best_val_top1': self.best_val_top1,
+            'rng': {
+                'python': random.getstate(),
+                'numpy': np.random.get_state(),
+                'torch': torch.get_rng_state(),
+                'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            },
+        }
+
+    def _save_checkpoint(self, stage):
+        """Write the resume checkpoint atomically: an eviction part-way through the write must
+        not leave a truncated file that the next attempt would then refuse to load."""
+        tmp = self.checkpoint_path + '.tmp'
+        torch.save(self._checkpoint_state(stage), tmp)
+        os.replace(tmp, self.checkpoint_path)
+        print(f'>>> checkpoint written (stage={stage} prior_epoch={self.prior_epoch} '
+              f'epoch={self.epoch} step={self.step})', flush=True)
+
+    def _resume_candidates(self):
+        """Every place a checkpoint from an earlier attempt might have landed.
+
+        The ordinary `checkpoint_exit_code` restart reuses the same sandbox on the same machine,
+        so the checkpoint is still exactly where we wrote it. An *eviction* is different: Condor
+        copies the former output sandbox into a fresh scratch dir, and it names transferred
+        directories "using only the base name" -- so `MapDiff/outputs` can come back as
+        `outputs/`, one level above the `MapDiff/` that train.sh cd's into. The HTCondor manual
+        does not state the restore layout for the checkpoint path either way, so probe the
+        plausible spots instead of silently restarting training from zero.
+        """
+        cands = [self.checkpoint_path, os.path.join('..', 'outputs', 'checkpoint', 'resume.pt')]
+        scratch = os.environ.get('_CONDOR_SCRATCH_DIR', '')
+        if scratch:
+            cands += [os.path.join(scratch, 'outputs', 'checkpoint', 'resume.pt'),
+                      os.path.join(scratch, 'MapDiff', 'outputs', 'checkpoint', 'resume.pt')]
+        # Preserve order, drop duplicates.
+        seen, out = set(), []
+        for c in cands:
+            key = os.path.normpath(os.path.abspath(c))
+            if key not in seen:
+                seen.add(key)
+                out.append(c)
+        return out
+
+    def load_checkpoint(self):
+        """Restore the checkpoint left by an earlier attempt, if there is one.
+
+        Returns the stage it stopped in ('prior' or 'diffusion'), else None.
+        """
+        found = next((c for c in self._resume_candidates() if os.path.exists(c)), None)
+        if found is None:
+            print('>>> no resume checkpoint found in '
+                  f'{self._resume_candidates()}; starting from scratch', flush=True)
+            return None
+        # Read from wherever it was found, but leave `self.checkpoint_path` alone: later writes
+        # must go to the canonical location inside the tree train.sub transfers, even when we
+        # resumed from a flattened copy somewhere else.
+        # map_location='cpu' keeps the RNG tensors on CPU, where `set_rng_state` wants them;
+        # `load_state_dict` copies into the already-placed module params regardless.
+        ckpt = torch.load(found, map_location='cpu', weights_only=False)
+
+        self.prior_epoch = ckpt['prior_epoch']
+        self.prior_step = ckpt['prior_step']
+        self.prior_model.load_state_dict(ckpt['prior_model'])
+        self.prior_optimizer.load_state_dict(ckpt['prior_opt'])
+        if self.prior_scheduler and ckpt.get('prior_sched'):
+            self.prior_scheduler.load_state_dict(ckpt['prior_sched'])
+
+        self.epoch = ckpt['epoch']
+        self.step = ckpt['step']
+        self.model.load_state_dict(ckpt['model'])
+        self.optimizer.load_state_dict(ckpt['opt'])
+        if self.scheduler and ckpt.get('sched'):
+            self.scheduler.load_state_dict(ckpt['sched'])
+
+        if ckpt.get('best_model') is not None:
+            self.best_model = copy.deepcopy(self.model)
+            self.best_model.load_state_dict(ckpt['best_model'])
+        self.best_val_step = ckpt['best_val_step']
+        self.best_val_epoch = ckpt['best_val_epoch']
+        self.best_val_recovery = ckpt['best_val_recovery']
+        self.best_val_perplexity = ckpt['best_val_perplexity']
+        self.best_val_top1 = ckpt['best_val_top1']
+        # Absent in checkpoints written before per-validation early stopping existed.
+        self.vals_since_best = ckpt.get('vals_since_best', 0)
+
+        rng = ckpt.get('rng') or {}
+        if rng.get('python') is not None:
+            random.setstate(rng['python'])
+        if rng.get('numpy') is not None:
+            np.random.set_state(rng['numpy'])
+        if rng.get('torch') is not None:
+            torch.set_rng_state(rng['torch'])
+        if rng.get('cuda') is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(rng['cuda'])
+
+        print(f'>>> resuming from {found} (stage={ckpt["stage"]} '
+              f'prior_epoch={self.prior_epoch} epoch={self.epoch} step={self.step})', flush=True)
+        return ckpt['stage']
+
+    def _maybe_checkpoint_and_exit(self, stage):
+        """Give the slot back before it takes it: once the wall budget is spent, checkpoint and
+        exit with `checkpoint_exit_code` so Condor transfers the checkpoint and requeues the
+        job, rather than letting the hard limit evict it with nothing to show for the run."""
+        if self.wall_budget_s is None:
+            return
+        elapsed = time.monotonic() - self._wall_start
+        if elapsed < self.wall_budget_s:
+            return
+        self._save_checkpoint(stage)
+        print(f'>>> wall budget spent ({elapsed:.0f}s >= {self.wall_budget_s:.0f}s); exiting '
+              f'{self.checkpoint_exit_code} to checkpoint and requeue', flush=True)
+        if self.wandb_run:
+            self.wandb_run.finish(exit_code=0)
+        sys.exit(self.checkpoint_exit_code)
+
     def _save_prior(self, mode='last'):
         config_dict = OmegaConf.to_container(self.config, resolve=True)
         data = {
@@ -250,7 +419,7 @@ class MapDiffTrainer:
         epochs = self.config.mask_train.train_epochs
         save_epochs = self.config.mask_train.save_epochs
         epoch_times = []
-        for _ in range(epochs):
+        while self.prior_epoch < epochs:
             epoch_start = time.monotonic()
             train_loss, metrics = self._prior_train_epoch()
             self.prior_train_table.add_row([self.prior_epoch, self.prior_step, train_loss.item()])
@@ -263,6 +432,9 @@ class MapDiffTrainer:
             if self.prior_epoch % save_epochs == 0 and self.prior_epoch > 10:
                 self._save_prior(mode='curr')
             torch.cuda.empty_cache()
+            if self.prior_epoch % self.checkpoint_every_epochs == 0:
+                self._save_checkpoint('prior')
+            self._maybe_checkpoint_and_exit('prior')
         if self.wandb_run and epoch_times:
             self.wandb_run.summary['pretrain_epoch_time_mean_s'] = float(np.mean(epoch_times))
             self.wandb_run.summary['pretrain_epoch_time_std_s'] = (
@@ -302,13 +474,15 @@ class MapDiffTrainer:
             all_logits = torch.tensor([])
             all_seq = torch.tensor([])
             recovery = []
-            # Everything scripts/train_residue_classifier.py's `run_val` logs, under the same
-            # keys -- per-protein top-1/5/10, perplexity, per-residue precision/recall/f1, the
-            # confusion matrix and the `pred_seqs` table (see lib/stats_utils.py).
             metrics = ResidueMetrics(three_letter_codes(AMINO_ACIDS), val_name='val')
 
+            # `on_batch` is the backstop that was missing when one validation pass ran for 43 h
+            # and the 72 h eviction took the run with it: the wall budget is checked between
+            # windows, so a slow validation checkpoints and requeues instead of being killed.
             for batch_logits, batch_seq, batch_idx, batch_names in self._eval_batches(
-                    self.val_dataloader, self.model, f"Epoch {self.epoch} [Val]"):
+                    self.val_dataloader, self.model, f"Epoch {self.epoch} [Val]",
+                    ensemble_num=self.val_ensemble_num,
+                    on_batch=lambda: self._maybe_checkpoint_and_exit('diffusion')):
                 all_logits = torch.cat([all_logits, batch_logits])
                 all_seq = torch.cat([all_seq, batch_seq])
 
@@ -348,6 +522,14 @@ class MapDiffTrainer:
                 self.best_val_recovery = median_recovery
                 self.best_val_perplexity = val_perp_mean
                 self.best_val_top1 = val_top1
+                self.vals_since_best = 0
+            else:
+                self.vals_since_best += 1
+                print(f'Val top-1 {val_top1:.4f} did not beat the best {self.best_val_top1:.4f} '
+                      f'by more than {self.early_stopping_min_delta} '
+                      f'({self.vals_since_best} validation(s) since the last improvement)')
+            if self.wandb_run:
+                self.wandb_run.log({'vals_since_best': self.vals_since_best, 'epoch': self.epoch})
 
     def train(self):
         """Stage 2: denoising diffusion training, seeded by (and jointly
@@ -386,11 +568,20 @@ class MapDiffTrainer:
                     epoch_times.append(epoch_dt)
                     if self.wandb_run:
                         self.wandb_run.log({'diffusion_epoch_time_s': epoch_dt, 'epoch': self.epoch})
-                    epoch_start = time.monotonic()
                     torch.cuda.empty_cache()
+                    # Before `epoch_start` is reset, so checkpoint-write time is not billed to
+                    # the next epoch's reported duration.
+                    if self.epoch % self.checkpoint_every_epochs == 0:
+                        self._save_checkpoint('diffusion')
+                    self._maybe_checkpoint_and_exit('diffusion')
+                    epoch_start = time.monotonic()
 
                 pbar.update(1)
                 if self.step != 0 and self.step % (self.save_and_sample_every * self.iter_one_epoch) == 0:
+                    # Decide before starting, so a validation either runs to completion or is
+                    # not begun; `_run_validation`'s per-window check covers a pass that turns
+                    # out to be slower than the budget left.
+                    self._maybe_checkpoint_and_exit('diffusion')
                     self._run_validation()
                     if self._should_stop_early():
                         break
@@ -409,16 +600,22 @@ class MapDiffTrainer:
         self.save(self.epoch, self.step, mode='last')
 
     def _should_stop_early(self):
-        if self.early_stopping_patience is None:
+        """Stop once `early_stopping_patience_vals` consecutive validations have failed to beat
+        the best val top-1. Patience counts validations, not epochs, because validation only
+        runs every `save_and_sample_every` epochs -- 1 means the first validation that does not
+        improve ends training."""
+        if self.early_stopping_patience_vals is None:
             return False
-        epochs_since_best = self.epoch - self.best_val_epoch
-        if epochs_since_best < self.early_stopping_patience:
+        if self.vals_since_best < self.early_stopping_patience_vals:
             return False
         print(f'Early stopping at epoch {self.epoch}: val top-1 recovery has not improved by more '
-              f'than {self.early_stopping_min_delta} in {epochs_since_best} epochs '
+              f'than {self.early_stopping_min_delta} in {self.vals_since_best} validation(s), '
+              f'{self.epoch - self.best_val_epoch} epochs '
               f'(best {self.best_val_top1:.4f} at epoch {self.best_val_epoch})')
         if self.wandb_run:
-            self.wandb_run.log({'early_stopped_epoch': self.epoch, 'epoch': self.epoch})
+            self.wandb_run.log({'early_stopped_epoch': self.epoch,
+                                'early_stopped_vals_since_best': self.vals_since_best,
+                                'epoch': self.epoch})
         return True
 
     def test(self):

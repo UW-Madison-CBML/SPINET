@@ -67,6 +67,20 @@ for f in api_keys.txt wandb_api.txt stats_utils.py relaxed_pdb.py traj_frames.py
     [[ -n "$f" && -f "$f" ]] && cp "$f" MapDiff/
 done
 
+# A resume checkpoint transferred in by train.sub lands flat in the scratch dir, which is not
+# one of the places MapDiffTrainer._resume_candidates() probes. Put it where the trainer writes
+# its own, so a fresh cluster picks up where an earlier one stopped. An eviction-restarted job
+# restores its own outputs/ tree, so never clobber a checkpoint that is already there.
+if [[ -f resume.pt ]]; then
+    if [[ -f MapDiff/outputs/checkpoint/resume.pt ]]; then
+        echo ">>> keeping the restored MapDiff/outputs/checkpoint/resume.pt over the transferred one"
+    else
+        echo ">>> staging transferred resume.pt into MapDiff/outputs/checkpoint/"
+        mkdir -p MapDiff/outputs/checkpoint
+        cp resume.pt MapDiff/outputs/checkpoint/resume.pt
+    fi
+fi
+
 cd MapDiff
 EXTRA_ARGS=()
 if [[ "${STRUCTURE_SOURCE}" == "traj" ]]; then
