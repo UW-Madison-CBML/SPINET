@@ -346,6 +346,7 @@ class SheafResidualSAN(nn.Module):
 
 # RoPE by Su et al.
 class RoPE(torch.nn.Module):
+    """Rotary positional embedding."""
     def __init__(self, kq_dim=32, theta=1e4): # sequences are not super long, keep theta smaller
         super().__init__()
         assert (kq_dim & 1) == 0, "kq_dim must be even"
@@ -356,7 +357,7 @@ class RoPE(torch.nn.Module):
         keys = keys.reshape(*keys.shape[:-1], self.kq_dim//2, 2)
         queries = queries.reshape(*queries.shape[:-1], self.kq_dim//2, 2)
 
-        # calculate rotatiosn
+        # calculate rotations
         exponents = (-1/(self.kq_dim//2)) * torch.arange(self.kq_dim//2, device = keys.device)# d//2
         angle_generators = torch.tensor(self.theta, device=keys.device) ** exponents # d//2
         angles = angle_generators[None, :] * torch.arange(keys.shape[1], device=keys.device)[:, None]
@@ -416,7 +417,7 @@ class TransformerBlock(torch.nn.Module):
         self.embedding_dim = embedding_dim
         self.num_heads = num_heads
         self.attention = SelfAttention(embedding_dim=self.embedding_dim, num_heads=self.num_heads)
-        self.mlp = torch.nn.Linear(embedding_dim, embedding_dim)
+        self.mlp = torch.nn.Linear(self.embedding_dim, self.embedding_dim)
         self.ln1 = torch.nn.modules.normalization.LayerNorm((self.embedding_dim,))
         self.ln2 = torch.nn.modules.normalization.LayerNorm((self.embedding_dim,))
 
@@ -426,6 +427,25 @@ class TransformerBlock(torch.nn.Module):
         x = x + self.mlp(F.relu(self.ln2(x)))
         return x
 
+class AblatedTransformerBlock(torch.nn.Module):
+    """Replace attention with position-wise mlp."""
+    def __init__(self, embedding_dim=32, num_heads=2):
+        super(AblatedTransformerBlock, self).__init__()
+        self.embedding_dim = embedding_dim
+        self.num_heads = num_heads
+        self.pos_mlp = torch.nn.Sequential(
+            torch.nn.Linear(embedding_dim, 2 * embedding_dim),
+            torch.nn.ReLU(),
+            torch.nn.Linear(2 * embedding_dim, embedding_dim),
+        )
+        self.mlp = torch.nn.Linear(self.embedding_dim, self.embedding_dim)
+        self.ln1 = torch.nn.modules.normalization.LayerNorm((self.embedding_dim,))
+        self.ln2 = torch.nn.modules.normalization.LayerNorm((self.embedding_dim,))
+
+    def forward(self, x, mask):
+        x = x + self.attention(self.ln1(x), mask)
+        x = x + self.mlp(F.relu(self.ln2(x)))
+        return x
 
 class EdgeToNodeAgg(MessagePassing):
     def __init__(self):
@@ -464,6 +484,7 @@ class InitDynamicsEmbedding(MessagePassing):
         self.project_nodes = nn.Linear(self.input_dim, self.hidden_dim)
         self.project_edges = nn.Linear(self.edge_dim, self.hidden_dim)
 
+        # still GRU?
         self.node_temporal_product = nn.GRU(self.hidden_dim, self.hidden_dim, batch_first=True)
         self.temp_mlp = nn.Sequential(nn.Linear(self.hidden_dim, self.hidden_dim), nn.ReLU(), nn.Linear(self.hidden_dim,self.hidden_dim))
 
@@ -569,7 +590,7 @@ class TimeSheafMessagePassing(MessagePassing):
 
 
 class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
-    def __init__(self, config=None, atoms=["CA", "N", "C", "O"], frame_origin="CA", num_classes=22, hidden_dim=64, num_timesteps=16, stalk_dim=8, num_blocks=8, num_heads=8, ablate_sheaves = False, ablate_edge_features = False, gat_dropout=0.2, classifier_dropout=0.2,restriction_map_type="low_rank", use_attention=True, use_masking=True):
+    def __init__(self, config=None, atoms=["CA", "N", "C", "O"], frame_origin="CA", num_classes=22, hidden_dim=64, num_timesteps=16, stalk_dim=8, num_blocks=8, num_heads=8, ablate_sheaves = False, ablate_edge_features = False, gat_dropout=0.2, classifier_dropout=0.2,restriction_map_type="low_rank", use_attention=True, use_masking=True, ablate_transformer=False):
         super(NodeSheafClassifier, self).__init__()
 
         assert hidden_dim % stalk_dim == 0, "stalk dim must evenly divide hidden dim"
@@ -583,6 +604,7 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
         self.num_classes = num_classes
         self.ablate_sheaves = ablate_sheaves
         self.ablate_edge_features = ablate_edge_features
+        self.ablate_transformer = ablate_transformer
         self.gat_dropout = gat_dropout
         self.classifier_dropout = classifier_dropout
         self.restriction_map_type = restriction_map_type
@@ -605,6 +627,7 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
                 self.num_classes = config.get("num_classes", num_classes)
                 self.ablate_sheaves = config.get("ablate_sheaves", ablate_sheaves)
                 self.ablate_edge_features = config.get("ablate_edge_features", ablate_edge_features)
+                self.ablate_transformer = config.get("ablate_transformer", ablate_transformer)
                 self.gat_dropout = config.get("gat_dropout", gat_dropout)
                 self.classifier_dropout = config.get("classifier_dropout", classifier_dropout)
                 self.restriction_map_type = config.get("restriction_map_type", restriction_map_type)
@@ -621,6 +644,7 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
                 self.num_classes = config.num_classes
                 self.ablate_sheaves = config.ablate_sheaves
                 self.ablate_edge_features = config.ablate_edge_features
+                self.ablate_transformer = ablate_transformer
                 self.gat_dropout = config.gat_dropout
                 self.classifier_dropout = config.classifier_dropout
                 self.restriction_map_type = config.restriction_map_type
@@ -628,10 +652,18 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
                 self.use_masking = config.use_masking
 
         self.init_dynamics_embedding = InitDynamicsEmbedding(15, 13, self.hidden_dim, self.stalk_dim, self.atoms, self.atom_indices, frame_origin=self.frame_origin, ablate_sheaves=self.ablate_sheaves, ablate_edge_features=self.ablate_edge_features)
-        self.temp_1 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
+
+        if ablate_transformer:
+            self.temp_1 = AblatedTransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
+        else:
+            self.temp_1 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
 
         self.temp_message_passing = TimeSheafMessagePassing(self.hidden_dim, self.stalk_dim, ablate_sheaves=self.ablate_sheaves, restriction_map_type="arbitrary")
-        self.temp_2 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
+
+        if ablate_transformer:
+            self.temp_2 = AblatedTransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
+        else:
+            self.temp_2 = TransformerBlock(embedding_dim=self.hidden_dim, num_heads=2)
 
         self.san = SheafResidualSAN(self.num_blocks, self.hidden_dim, self.stalk_dim, self.num_heads, dropout = self.gat_dropout, ablate_sheaves=self.ablate_sheaves, restriction_map_type=self.restriction_map_type, use_attention=self.use_attention)
 
@@ -647,6 +679,8 @@ class NodeSheafClassifier(nn.Module, PyTorchModelHubMixin):
     def forward(self, data, return_sheaf=False, mask=None):
         """
         mask must be left padded!!!!!!!!!
+
+        or use ragged tensors?
 
         """
         data.x = self.init_dynamics_embedding(data.x, data.pos, data.frame_maps, data.edge_index, data.edge_attr)
