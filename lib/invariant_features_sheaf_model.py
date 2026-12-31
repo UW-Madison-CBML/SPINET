@@ -443,7 +443,7 @@ class AblatedTransformerBlock(torch.nn.Module):
         self.ln2 = torch.nn.modules.normalization.LayerNorm((self.embedding_dim,))
 
     def forward(self, x, mask):
-        x = x + self.attention(self.ln1(x), mask)
+        x = x + self.pos_mlp(self.ln1(x)) # mask not used
         x = x + self.mlp(F.relu(self.ln2(x)))
         return x
 
